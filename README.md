@@ -12,6 +12,14 @@ MyBox 是一个基于 [`github.com/egoist/mygo`](https://github.com/egoist/mygo)
 6. **类 uTools 的 JS 插件系统**：支持内置与用户本地目录加载 `plugin.json` + HTML/JS 插件，自动注入兼容层 `window.utools` / `window.mybox`（含独立 SQLite KV、域名白名单国内直连请求、写入待办、以及受信任原生置顶悬浮窗与双向消息），内置「快捷便签」示例插件。
 7. **B 站音乐搜索插件 + 迷你悬浮窗**：作为首个内置首方 JS 插件运行，支持主命令栏 `bz 歌名` / `music 歌手` 带参直达或粘贴 BV 号检索，经国内直连 Token 保护回环流式代理播放（支持 `Range` 拖拽），并可拉起紧凑置顶迷你音乐悬浮窗与可展开播放队列。
 
+## 下载安装包
+
+前往 [GitHub Releases](https://github.com/1518830942/mybox/releases/latest) 直接下载对应平台安装包：
+
+- **macOS**：Apple Silicon 下载 `mybox-<ver>-arm64.dmg`，Intel 芯片下载 `mybox-<ver>-amd64.dmg`，拖入「应用程序」即可使用（首次打开如遇未签名提示，在「系统设置 → 隐私与安全性」点「仍要打开」或执行 `xattr -cr /Applications/MyBox.app`）。
+- **Windows**：下载 `mybox-setup-<ver>-amd64.exe` 安装向导，或下载免安装便携版 `mybox-<ver>-windows-amd64-portable.zip` 解压运行 `MyBox.exe`。
+- **Linux**：提供 `.deb`（Debian/Ubuntu）、`.rpm`（Fedora/RHEL）与 `.tar.gz`（含 `install.sh`）。
+
 ## 快速构建与运行
 
 ### 环境要求

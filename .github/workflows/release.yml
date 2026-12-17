@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  ensure-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Resolve tag & version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "MyBox $TAG" --generate-notes
+          fi
+
+  package:
+    needs: ensure-release
+    name: Package ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            platform: "darwin/arm64,darwin/amd64"
+          - name: Windows
+            os: ubuntu-latest
+            platform: "windows/amd64,windows/arm64"
+          - name: Linux
+            os: ubuntu-latest
+            platform: "linux/amd64,linux/arm64"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Install NSIS (for Windows setup.exe installer)
+        if: matrix.name == 'Windows'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+
+      - name: Build release packages with MyGo
+        env:
+          VERSION: ${{ needs.ensure-release.outputs.version }}
+        run: |
+          go tool mygo build -version "$VERSION" -platform "${{ matrix.platform }}"
+
+      - name: Collect & upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.ensure-release.outputs.tag }}
+          VERSION: ${{ needs.ensure-release.outputs.version }}
+        run: |
+          mkdir -p upload-assets
+          if [ "${{ matrix.name }}" = "macOS" ]; then
+            cp build/release/darwin-arm64/*.dmg upload-assets/
+            cp build/release/darwin-amd64/*.dmg upload-assets/
+          elif [ "${{ matrix.name }}" = "Windows" ]; then
+            cp build/release/windows-amd64/*setup*.exe upload-assets/ 2>/dev/null || true
+            cp build/release/windows-arm64/*setup*.exe upload-assets/ 2>/dev/null || true
+            (cd build/release/windows-amd64 && zip -q "../../../upload-assets/mybox-${VERSION}-windows-amd64-portable.zip" MyBox.exe)
+            (cd build/release/windows-arm64 && zip -q "../../../upload-assets/mybox-${VERSION}-windows-arm64-portable.zip" MyBox.exe)
+          elif [ "${{ matrix.name }}" = "Linux" ]; then
+            cp build/release/linux-amd64/*.deb build/release/linux-amd64/*.rpm build/release/linux-amd64/*.tar.gz upload-assets/
+            cp build/release/linux-arm64/*.deb build/release/linux-arm64/*.rpm build/release/linux-arm64/*.tar.gz upload-assets/
+          fi
+          ls -lh upload-assets/
+          gh release upload "$TAG" upload-assets/* --repo "$GITHUB_REPOSITORY" --clobber

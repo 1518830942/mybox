@@ -1,13 +1,22 @@
 {
   "name": "MyBox",
   "slug": "mybox",
-  "identifier": "com.local.mybox",
-  "version": "0.1.0",
+  "identifier": "io.github.1518830942.mybox",
+  "version": "1.0.0",
+  "copyright": "© 2026 MyBox",
+  "publisher": "MyBox",
+  "license": "MIT",
+  "icon": "resources/icon.png",
+  "buildCommand": "npm --prefix frontend run build",
   "frontendDist": "frontend/dist",
-  "out": "build",
+  "out": "build/release",
   "macos": {
     "infoPlist": {
       "LSUIElement": true
     }
+  },
+  "linux": {
+    "comment": "Cross-platform uTools-like desktop launcher & toolbox",
+    "categories": ["Utility"]
   }
 }

@@ -172,14 +172,7 @@ func main() {
 	})
 
 	mygo.SetFrontend(distFS)
-	mygo.BindAs("SettingsService", settingsSvc)
-	mygo.BindAs("AppService", appsSvc)
-	mygo.BindAs("FileSearchService", fileSvc)
-	mygo.BindAs("VaultService", vaultSvc)
-	mygo.BindAs("TodoService", todoSvc)
-	mygo.BindAs("FavoritesService", favSvc)
-	mygo.BindAs("PluginService", pluginSvc)
-	mygo.BindAs("WindowService", winSvc)
+	desktop.BindAll(settingsSvc, appsSvc, fileSvc, vaultSvc, todoSvc, favSvc, pluginSvc, winSvc)
 
 	if err := shell.Run(); err != nil {
 		log.Fatal(err)

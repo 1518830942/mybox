@@ -10,6 +10,7 @@ build/
 dist/
 frontend/dist/
 frontend/node_modules/
+mygo.ts
 *.exe
 *.app
 *.dmg
