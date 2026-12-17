@@ -30,10 +30,11 @@ type Shell struct {
 	settings     *settings.Service
 	apps         *apps.Service
 	viewFn       func()
-	quitting     bool
-	pinned       bool
-	onReadyHook  func()
-	onFileDropFn func(paths []string)
+	quitting       bool
+	pinned         bool
+	onReadyHook    func()
+	onFileDropFn   func(paths []string)
+	onCheckUpdates func()
 }
 
 // NewShell constructs the pure Native UI desktop shell coordinator.
@@ -56,6 +57,13 @@ func (s *Shell) SetOnReadyHook(fn func()) {
 func (s *Shell) SetOnFileDrop(fn func(paths []string)) {
 	s.mu.Lock()
 	s.onFileDropFn = fn
+	s.mu.Unlock()
+}
+
+// SetOnCheckUpdates registers a callback triggered from the system tray "检查更新…" item.
+func (s *Shell) SetOnCheckUpdates(fn func()) {
+	s.mu.Lock()
+	s.onCheckUpdates = fn
 	s.mu.Unlock()
 }
 
@@ -249,6 +257,18 @@ func (s *Shell) setupTrayMenu(shortcut string) {
 			Label:       "打开 MyBox",
 			Accelerator: shortcut,
 			Click:       func(*mygo.MenuItem, *mygo.Window) { s.Show() },
+		},
+		{
+			Label: "检查更新…",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.Show()
+				s.mu.RLock()
+				fn := s.onCheckUpdates
+				s.mu.RUnlock()
+				if fn != nil {
+					fn()
+				}
+			},
 		},
 		mygo.Separator(),
 		{

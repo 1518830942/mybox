@@ -8,6 +8,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/local/mybox/internal/service/todo"
+	"github.com/local/mybox/internal/service/updater"
 	"github.com/local/mybox/internal/service/vault"
 )
 
@@ -673,13 +674,113 @@ func (a *App) renderSettingsView() {
 			})
 		})
 
-		// Runtime info card
-		ui.Column().Style(s.Width(s.Fill), cardStyle(14), s.Gap(6)).Children(func() {
-			ui.Text("关于 MyBox").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Text("版本：v2.0.0（纯原生桌面界面 · 零 WebView）").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			if sv.DataDir != "" {
-				ui.Text("本地数据目录："+sv.DataDir).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+		// Software Update & Runtime Info Card
+		ui.Dynamic(func() {
+			up := a.updateState.Get()
+			curVer := up.CurrentVersion
+			if curVer == "" {
+				curVer = updater.DefaultVersion
 			}
+
+			ui.Column().Style(s.Width(s.Fill), cardStyle(14), s.Gap(10)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						ui.Text("版本与软件更新").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+						pillTag("v"+curVer, true)
+						if up.Status == updater.StatusAvailable && up.LatestVersion != "" {
+							pillTag("新版 v"+up.LatestVersion, true)
+						} else if up.Status == updater.StatusUpToDate {
+							pillTag("已是最新", false)
+						} else if up.Status == updater.StatusInstalled {
+							pillTag("等待重启升级", true)
+						}
+					})
+
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						switch up.Status {
+						case updater.StatusChecking:
+							smallButton("检查中…", false, false, func() {})
+						case updater.StatusDownloading:
+							pillTag(fmt.Sprintf("下载中 %.0f%%", up.Progress*100), true)
+						case updater.StatusInstalled:
+							smallButton("立即重启升级", true, false, func() {
+								if a.svc.Updater != nil {
+									a.svc.Updater.Relaunch()
+								}
+							})
+						case updater.StatusAvailable:
+							if up.AutoUpdateReady {
+								smallButton("立即更新", true, false, func() {
+									if a.svc.Updater != nil {
+										a.svc.Updater.InstallAsync()
+									}
+								})
+							} else {
+								smallButton("打开发布页", true, false, func() {
+									if a.svc.Updater != nil {
+										_ = a.svc.Updater.OpenReleasesPage()
+									}
+								})
+							}
+							smallButton("重新检查", false, false, func() {
+								if a.svc.Updater != nil {
+									a.svc.Updater.CheckAsync()
+								}
+							})
+						default:
+							smallButton("检查更新", true, false, func() {
+								if a.svc.Updater != nil {
+									a.svc.Updater.CheckAsync()
+								}
+							})
+							smallButton("发布页", false, false, func() {
+								if a.svc.Updater != nil {
+									_ = a.svc.Updater.OpenReleasesPage()
+								}
+							})
+						}
+					})
+				})
+
+				if up.Status == updater.StatusDownloading {
+					ui.ProgressBar(up.Progress).Style(s.Width(s.Fill))
+				}
+
+				if up.Message != "" {
+					msgColor := s.Palette.TextMuted
+					if up.Status == updater.StatusError || up.RolledBackFrom != "" {
+						msgColor = s.Palette.Danger
+					} else if up.Status == updater.StatusAvailable || up.Status == updater.StatusInstalled {
+						msgColor = s.Palette.Accent
+					}
+					ui.Text(up.Message).Style(s.FontSize(12), s.TextColor(msgColor))
+				} else if up.AutoUpdateReady {
+					ui.Text("已开启签名差分自动更新，检测到新版本后可一键下载并自动重启升级。").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				} else {
+					ui.Text("通过正式安装包安装后，可直接在此一键自动更新并支持启动异常自动回滚。").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				}
+
+				if up.Notes != "" && (up.Status == updater.StatusAvailable || up.Status == updater.StatusDownloading || up.Status == updater.StatusInstalled) {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(9, 11),
+						s.Radius(8),
+						s.Background(colorChipBg),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+						s.Gap(3),
+					).Children(func() {
+						ui.Text("新版本更新说明").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+						ui.Text(truncateRunes(up.Notes, 320)).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+					})
+				}
+
+				ui.Divider()
+				ui.Text("MyBox 纯原生桌面界面 · 零 WebView").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				if sv.DataDir != "" {
+					ui.Text("本地数据目录："+sv.DataDir).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+				}
+			})
 		})
 	})
 }

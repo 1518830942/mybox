@@ -20,6 +20,7 @@ import (
 	"github.com/local/mybox/internal/service/plugins"
 	"github.com/local/mybox/internal/service/settings"
 	"github.com/local/mybox/internal/service/todo"
+	"github.com/local/mybox/internal/service/updater"
 	"github.com/local/mybox/internal/service/vault"
 	"github.com/local/mybox/internal/store"
 )
@@ -107,6 +108,8 @@ func main() {
 		log.Fatalf("init plugins service: %v", err)
 	}
 
+	updaterSvc := updater.New(updater.Options{})
+
 	uiApp := nativeui.New(nativeui.Services{
 		Settings:  settingsSvc,
 		Apps:      appsSvc,
@@ -115,18 +118,21 @@ func main() {
 		Todo:      todoSvc,
 		Favorites: favSvc,
 		Plugins:   pluginSvc,
+		Updater:   updaterSvc,
 	})
 	pluginSvc.SetFloatingDriver(nativeui.NewFloatingDriver(uiApp))
 
 	shell := desktop.NewShell(settingsSvc, appsSvc, uiApp.MainView)
 	uiApp.SetWindowHooks(shell.Hide, shell.SetPinned)
 	shell.SetOnFileDrop(uiApp.ReceiveDroppedFiles)
+	shell.SetOnCheckUpdates(uiApp.OpenUpdateCheck)
 
 	fileSvc.SetOnOpenAction(shell.Hide)
 	vaultSvc.SetOnOpenAction(shell.Hide)
 	todoSvc.SetOnOpenAction(shell.Hide)
 
 	shell.SetOnReadyHook(func() {
+		updaterSvc.ConfirmStart()
 		go func() {
 			if _, err := appsSvc.Refresh(); err != nil {
 				log.Printf("initial app scan warning: %v", err)
@@ -135,6 +141,8 @@ func main() {
 				log.Printf("initial file index error: %v", err)
 			}
 			uiApp.RefreshAll()
+			time.Sleep(4 * time.Second)
+			updaterSvc.CheckAsync()
 		}()
 	})
 

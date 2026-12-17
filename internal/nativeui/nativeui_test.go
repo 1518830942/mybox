@@ -20,6 +20,7 @@ import (
 	"github.com/local/mybox/internal/service/plugins"
 	"github.com/local/mybox/internal/service/settings"
 	"github.com/local/mybox/internal/service/todo"
+	"github.com/local/mybox/internal/service/updater"
 	"github.com/local/mybox/internal/service/vault"
 	"github.com/local/mybox/internal/store"
 )
@@ -37,6 +38,33 @@ func (stubAppProvider) ListInstalled() ([]apps.InstalledApp, error) {
 
 func (stubAppProvider) IconPNG(path string, size int) ([]byte, error) { return makeTestPNG(), nil }
 func (stubAppProvider) Launch(app apps.InstalledApp) error            { return nil }
+
+type stubUpdatePending struct {
+	ver   string
+	notes string
+}
+
+func (s stubUpdatePending) Version() string { return s.ver }
+func (s stubUpdatePending) Notes() string   { return s.notes }
+func (s stubUpdatePending) Install(_ context.Context, progress func(downloaded, total int64)) error {
+	if progress != nil {
+		progress(1024, 1024)
+	}
+	return nil
+}
+
+type stubUpdaterBackend struct {
+	pending updater.PendingUpdate
+}
+
+func (s *stubUpdaterBackend) Enabled() bool          { return true }
+func (s *stubUpdaterBackend) CurrentVersion() string { return "2.2.0" }
+func (s *stubUpdaterBackend) ConfirmStart()          {}
+func (s *stubUpdaterBackend) RolledBack() string     { return "" }
+func (s *stubUpdaterBackend) Check(_ context.Context) (updater.PendingUpdate, error) {
+	return s.pending, nil
+}
+func (s *stubUpdaterBackend) Relaunch() {}
 
 func makeTestPNG() []byte {
 	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
@@ -155,6 +183,15 @@ func setupNativeUITest(t *testing.T) (*App, string, func()) {
 		},
 	}, false)
 
+	updaterSvc := updater.New(updater.Options{
+		Backend: &stubUpdaterBackend{
+			pending: stubUpdatePending{
+				ver:   "2.3.0",
+				notes: "新增应用内一键签名差分更新、下载进度条与启动异常自动回滚保护。",
+			},
+		},
+	})
+
 	app := New(Services{
 		Settings:  settingsSvc,
 		Apps:      appsSvc,
@@ -163,6 +200,7 @@ func setupNativeUITest(t *testing.T) (*App, string, func()) {
 		Todo:      todoSvc,
 		Favorites: favSvc,
 		Plugins:   pluginSvc,
+		Updater:   updaterSvc,
 	})
 
 	cleanup := func() {
@@ -330,10 +368,38 @@ func TestNativeUIEndToEndAndSnapshots(t *testing.T) {
 		t.Fatalf("click 设置: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("Alt+Space") || !tt.HasText("零 WebView") {
-		t.Fatalf("expected Alt+Space and native UI info in Settings, texts=%v", tt.Texts())
+	if !tt.HasText("Alt+Space") || !tt.HasText("零 WebView") || !tt.HasText("检查更新") {
+		t.Fatalf("expected Alt+Space, native UI info and updater card in Settings, texts=%v", tt.Texts())
 	}
 	saveShot(t, shotDir, "12_settings_light.png", tt.Image())
+
+	// Verify in-app update discovery -> available banner + notes -> install -> ready to relaunch
+	if _, err := app.svc.Updater.Check(context.Background()); err != nil {
+		t.Fatalf("updater check: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("新版 v2.3.0") || !tt.HasText("立即更新") {
+		t.Fatalf("expected available update banner and button, texts=%v", tt.Texts())
+	}
+	tt.SetDark(true)
+	tt.Frame()
+	saveShot(t, shotDir, "19_update_available_dark.png", tt.Image())
+	tt.SetDark(false)
+	tt.Resize(390, 720)
+	tt.Frame()
+	saveShot(t, shotDir, "20_narrow_update_light.png", tt.Image())
+	tt.Resize(780, 580)
+	tt.Frame()
+
+	if _, err := app.svc.Updater.Install(context.Background()); err != nil {
+		t.Fatalf("updater install: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("立即重启升级") {
+		t.Fatalf("expected relaunch button after update install, texts=%v", tt.Texts())
+	}
+	app.updateBannerHide.Set(true)
+	tt.Frame()
 
 	// 7. Test native OS File Drop directly onto the window
 	tt.DropFiles(ui.Point{X: 300, Y: 300}, srcDoc)

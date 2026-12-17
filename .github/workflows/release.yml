@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.0.0)"
+        description: "Release tag (e.g. v2.2.0)"
         required: true
-        default: "v2.0.0"
+        default: "v2.2.0"
 
 permissions:
   contents: write
@@ -21,6 +21,8 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Resolve tag & version
         id: meta
         run: |
@@ -35,7 +37,7 @@ jobs:
         run: |
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "MyBox $TAG (纯原生 UI · 零 WebView)" --generate-notes
+              --title "MyBox $TAG (纯原生 UI · 支持应用内一键更新)" --generate-notes
           fi
 
   package:
@@ -66,30 +68,44 @@ jobs:
         if: matrix.name == 'Windows'
         run: sudo apt-get update && sudo apt-get install -y nsis
 
-      - name: Build pure-Go native packages with MyGo
+      - name: Build signed native packages & update manifests with MyGo
         env:
+          GH_TOKEN: ${{ github.token }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
           VERSION: ${{ needs.ensure-release.outputs.version }}
         run: |
           go tool mygo build -version "$VERSION" -platform "${{ matrix.platform }}"
 
-      - name: Collect & upload release assets
+      - name: Collect & upload installers, signed update archives, deltas & manifests
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.ensure-release.outputs.tag }}
           VERSION: ${{ needs.ensure-release.outputs.version }}
         run: |
-          mkdir -p upload-assets
+          mkdir -p upload-assets upload-manifests
           if [ "${{ matrix.name }}" = "macOS" ]; then
-            cp build/release/darwin-arm64/*.dmg upload-assets/
-            cp build/release/darwin-amd64/*.dmg upload-assets/
+            for dir in build/release/darwin-arm64 build/release/darwin-amd64; do
+              cp "$dir"/*.dmg "$dir"/*.tar.gz "$dir"/*.delta upload-assets/ 2>/dev/null || true
+              cp "$dir"/update-*.json upload-manifests/ 2>/dev/null || true
+            done
           elif [ "${{ matrix.name }}" = "Windows" ]; then
-            cp build/release/windows-amd64/*setup*.exe upload-assets/ 2>/dev/null || true
-            cp build/release/windows-arm64/*setup*.exe upload-assets/ 2>/dev/null || true
+            for dir in build/release/windows-amd64 build/release/windows-arm64; do
+              cp "$dir"/*setup*.exe "$dir"/*.zip "$dir"/*.tar.gz "$dir"/*.delta upload-assets/ 2>/dev/null || true
+              cp "$dir"/update-*.json upload-manifests/ 2>/dev/null || true
+            done
             (cd build/release/windows-amd64 && zip -q "../../../upload-assets/mybox-${VERSION}-windows-amd64-portable.zip" MyBox.exe)
             (cd build/release/windows-arm64 && zip -q "../../../upload-assets/mybox-${VERSION}-windows-arm64-portable.zip" MyBox.exe)
           elif [ "${{ matrix.name }}" = "Linux" ]; then
-            cp build/release/linux-amd64/*.deb build/release/linux-amd64/*.rpm build/release/linux-amd64/*.tar.gz upload-assets/
-            cp build/release/linux-arm64/*.deb build/release/linux-arm64/*.rpm build/release/linux-arm64/*.tar.gz upload-assets/
+            for dir in build/release/linux-amd64 build/release/linux-arm64; do
+              cp "$dir"/*.deb "$dir"/*.rpm "$dir"/*.tar.gz "$dir"/*.delta upload-assets/ 2>/dev/null || true
+              cp "$dir"/update-*.json upload-manifests/ 2>/dev/null || true
+            done
           fi
-          ls -lh upload-assets/
-          gh release upload "$TAG" upload-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          ls -lh upload-assets/ upload-manifests/
+          # Upload archives & installers first, then manifests last so installed apps never see an incomplete release.
+          if [ -n "$(ls -A upload-assets)" ]; then
+            gh release upload "$TAG" upload-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+          if [ -n "$(ls -A upload-manifests)" ]; then
+            gh release upload "$TAG" upload-manifests/* --repo "$GITHUB_REPOSITORY" --clobber
+          fi

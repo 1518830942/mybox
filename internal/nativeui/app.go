@@ -18,6 +18,7 @@ import (
 	"github.com/local/mybox/internal/service/plugins"
 	"github.com/local/mybox/internal/service/settings"
 	"github.com/local/mybox/internal/service/todo"
+	"github.com/local/mybox/internal/service/updater"
 	"github.com/local/mybox/internal/service/vault"
 )
 
@@ -30,6 +31,7 @@ type Services struct {
 	Todo      *todo.Service
 	Favorites *favorites.Service
 	Plugins   *plugins.Service
+	Updater   *updater.Service
 }
 
 // App owns reactive signals and renders the entire MyBox Native UI (zero WebView).
@@ -111,11 +113,13 @@ type App struct {
 	floatingList       *ui.Signal[[]plugins.FloatingWindowState]
 	musicState         *ui.Signal[plugins.MusicState]
 
-	// Settings
-	settingsView  *ui.Signal[settings.View]
-	shortcutInput *ui.Signal[string]
-	hideOnBlurSig *ui.Signal[bool]
-	themeIdxSig   *ui.Signal[int]
+	// Settings & In-App Updater
+	settingsView     *ui.Signal[settings.View]
+	shortcutInput    *ui.Signal[string]
+	hideOnBlurSig    *ui.Signal[bool]
+	themeIdxSig      *ui.Signal[int]
+	updateState      *ui.Signal[updater.State]
+	updateBannerHide *ui.Signal[bool]
 
 	// Image decoding cache with per-URL reactive signals & direct memory/disk bypass (zero local HTTP).
 	imgMu    sync.RWMutex
@@ -207,6 +211,8 @@ func New(svc Services) *App {
 		shortcutInput:      ui.NewSignal(cfgView.Config.Shortcut),
 		hideOnBlurSig:      ui.NewSignal(cfgView.Config.HideOnBlur),
 		themeIdxSig:        ui.NewSignal(themeIdx),
+		updateState:        ui.NewSignalFunc(initialUpdateState(svc.Updater), nil),
+		updateBannerHide:   ui.NewSignal(false),
 		imgCache:           make(map[string]*imgCacheEntry),
 		imgHTTP:            netutil.DirectClient(8 * time.Second),
 	}
@@ -241,8 +247,44 @@ func New(svc Services) *App {
 		)
 	}
 
+	if svc.Updater != nil {
+		svc.Updater.SetOnChange(func(st updater.State) {
+			a.postUI(func() {
+				a.updateState.Set(st)
+				if st.Status == updater.StatusAvailable || st.Status == updater.StatusInstalled {
+					a.updateBannerHide.Set(false)
+				}
+				if st.RolledBackFrom != "" && st.Message != "" {
+					a.toast(st.Message, true)
+				}
+			})
+		})
+	}
+
 	a.RefreshAll()
 	return a
+}
+
+func initialUpdateState(u *updater.Service) updater.State {
+	if u != nil {
+		return u.State()
+	}
+	return updater.State{
+		Status:         updater.StatusIdle,
+		CurrentVersion: updater.DefaultVersion,
+		ReleaseURL:     updater.ReleasesPageURL,
+	}
+}
+
+// OpenUpdateCheck switches to Settings and triggers an in-app update check (used by tray menu).
+func (a *App) OpenUpdateCheck() {
+	a.postUI(func() {
+		a.updateBannerHide.Set(false)
+		a.switchTab("settings")
+		if a.svc.Updater != nil {
+			a.svc.Updater.CheckAsync()
+		}
+	})
 }
 
 // SetWindowHooks wires native shell window actions (hide/pin) into the UI controller.
@@ -759,6 +801,17 @@ func (a *App) MainView() {
 			a.renderDropBar()
 		})
 
+		// 3b. In-App Update Ready / Available Banner
+		ui.Show(func() bool {
+			if a.updateBannerHide.Get() {
+				return false
+			}
+			st := a.updateState.Get().Status
+			return st == updater.StatusAvailable || st == updater.StatusDownloading || st == updater.StatusInstalled
+		}, func() {
+			a.renderUpdateBanner()
+		})
+
 		ui.Divider()
 
 		// 4. Main Scrollable Workspace
@@ -945,6 +998,12 @@ func (a *App) renderTabStrip() {
 				favLbl = fmt.Sprintf("收藏 %d", favRes.UnreadCount)
 			}
 
+			upSt := a.updateState.Get().Status
+			settingsLbl := "设置"
+			if upSt == updater.StatusAvailable || upSt == updater.StatusInstalled {
+				settingsLbl = "设置 ↑"
+			}
+
 			tabs := []struct {
 				id    string
 				label string
@@ -955,7 +1014,7 @@ func (a *App) renderTabStrip() {
 				{"todo", todoLbl},
 				{"favorites", favLbl},
 				{"plugins", "JS 插件"},
-				{"settings", "设置"},
+				{"settings", settingsLbl},
 			}
 			for _, t := range tabs {
 				tid := t.id
@@ -966,50 +1025,109 @@ func (a *App) renderTabStrip() {
 }
 
 func (a *App) renderDropBar() {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Margin(0, 14, 10, 14),
-		s.Padding(9, 12),
-		s.Radius(10),
-		s.Background(colorDropBg),
-		s.BorderWidth(1),
-		s.BorderColor(colorDropBorder),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Wrap(true),
-		s.Gap(8),
-	).Children(func() {
-		ui.Dynamic(func() {
-			if a.dragOver.Get() {
-				ui.Text("松开鼠标即可接收本地文件（支持一键归档到部门项目或加入待办）").Style(
-					s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent),
-				)
-				return
-			}
-			paths := a.droppedPaths.Get()
-			if len(paths) == 0 {
-				return
-			}
-			first := filepath.Base(paths[0])
-			summary := fmt.Sprintf("已拖入：%s", first)
-			if len(paths) > 1 {
-				summary = fmt.Sprintf("已拖入 %d 个文件（%s 等）", len(paths), first)
-			}
-			ui.Text(summary).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-				smallButton("归档到部门项目", true, false, func() {
-					a.vaultSourceInput.Set(paths[0])
-					a.vaultFileInOpen.Set(true)
-					a.suggestVaultForCurrent()
-					a.droppedPaths.Set(nil)
-					a.switchTab("vault")
+	ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(9, 12),
+			s.Radius(10),
+			s.Background(colorDropBg),
+			s.BorderWidth(1),
+			s.BorderColor(colorDropBorder),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Wrap(true),
+			s.Gap(8),
+		).Children(func() {
+			ui.Dynamic(func() {
+				if a.dragOver.Get() {
+					ui.Text("松开鼠标即可接收本地文件（支持一键归档到部门项目或加入待办）").Style(
+						s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent),
+					)
+					return
+				}
+				paths := a.droppedPaths.Get()
+				if len(paths) == 0 {
+					return
+				}
+				first := filepath.Base(paths[0])
+				summary := fmt.Sprintf("已拖入：%s", first)
+				if len(paths) > 1 {
+					summary = fmt.Sprintf("已拖入 %d 个文件（%s 等）", len(paths), first)
+				}
+				ui.Text(summary).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+					smallButton("归档到部门项目", true, false, func() {
+						a.vaultSourceInput.Set(paths[0])
+						a.vaultFileInOpen.Set(true)
+						a.suggestVaultForCurrent()
+						a.droppedPaths.Set(nil)
+						a.switchTab("vault")
+					})
+					smallButton("全部加入待办", false, false, func() {
+						a.addPathsToTodo(paths)
+						a.droppedPaths.Set(nil)
+					})
+					smallButton("清除", false, false, func() {
+						a.droppedPaths.Set(nil)
+					})
 				})
-				smallButton("全部加入待办", false, false, func() {
-					a.addPathsToTodo(paths)
-					a.droppedPaths.Set(nil)
-				})
-				smallButton("清除", false, false, func() {
-					a.droppedPaths.Set(nil)
+			})
+		})
+	})
+}
+
+func (a *App) renderUpdateBanner() {
+	ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(8, 12),
+			s.Radius(10),
+			s.Background(colorDropBg),
+			s.BorderWidth(1),
+			s.BorderColor(colorDropBorder),
+			s.Align(s.Center),
+			s.Justify(s.SpaceBetween),
+			s.Wrap(true),
+			s.Gap(8),
+		).Children(func() {
+			ui.Dynamic(func() {
+				up := a.updateState.Get()
+				msg := up.Message
+				if msg == "" {
+					msg = fmt.Sprintf("发现新版本 v%s", up.LatestVersion)
+				}
+				ui.Text(msg).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(s.Px(140)))
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					switch up.Status {
+					case updater.StatusAvailable:
+						if up.AutoUpdateReady {
+							smallButton("立即更新", true, false, func() {
+								if a.svc.Updater != nil {
+									a.svc.Updater.InstallAsync()
+								}
+							})
+						} else {
+							smallButton("前往下载", true, false, func() {
+								if a.svc.Updater != nil {
+									_ = a.svc.Updater.OpenReleasesPage()
+								}
+							})
+						}
+						smallButton("查看详情", false, false, func() {
+							a.switchTab("settings")
+						})
+						smallButton("稍后", false, false, func() {
+							a.updateBannerHide.Set(true)
+						})
+					case updater.StatusDownloading:
+						pillTag(fmt.Sprintf("%.0f%%", up.Progress*100), true)
+					case updater.StatusInstalled:
+						smallButton("立即重启升级", true, false, func() {
+							if a.svc.Updater != nil {
+								a.svc.Updater.Relaunch()
+							}
+						})
+					}
 				})
 			})
 		})
