@@ -1,0 +1,27 @@
+{
+  "id": "bili-music",
+  "name": "B 站音乐",
+  "version": "1.0.0",
+  "description": "搜索 B 站音乐与视频原声，支持队列播放、一键转待办与桌面置顶迷你音乐悬浮窗",
+  "main": "index.html",
+  "permissions": [
+    "http:bilibili.com",
+    "floatingWindow",
+    "storage",
+    "todo"
+  ],
+  "features": [
+    {
+      "code": "bili-music",
+      "explain": "搜索 B 站音乐并在迷你悬浮窗播放",
+      "cmds": [
+        "B站音乐",
+        "b站音乐",
+        "bilibili",
+        "听歌",
+        "music",
+        "bz"
+      ]
+    }
+  ]
+}

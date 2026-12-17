@@ -1,0 +1,30 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Build & Runtime
+build/
+dist/
+frontend/dist/
+frontend/node_modules/
+*.exe
+*.app
+*.dmg
+*.msi
+*.deb
+*.rpm
+coverage.out
+
+# Hugo / OINK generated artifacts
+docs/public/
+docs/resources/
+docs/.hugo_build.lock
+
+# Local user data & caches
+.mybox-dev/
+*.db
+*.db-wal
+*.db-shm

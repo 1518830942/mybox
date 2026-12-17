@@ -1,0 +1,41 @@
+sections: [hero, cards, cta]
+
+hero:
+  align: center
+  eyebrow: MyBox · 基于 MyGo（纯 Go 零 CGO）的跨平台类 uTools 效率工具箱
+  title_lines:
+    - words: [{ text: MyBox }]
+    - words: [{ text: 跨平台桌面效率启动器与工具箱 }]
+  lead: 一键 Alt+Space 唤起，融合 Go 极速文件搜索、拼音应用启动、部门项目多版本归档、极简万能待办、三端收藏扫描、类 uTools JS 插件系统与 B 站迷你音乐悬浮窗。
+  actions:
+    - { label: 阅读方案 Spec, url: docs/spec/, icon: fa-solid fa-compass-drafting, style: primary }
+    - { label: 查看分阶段进度, url: docs/progress/, icon: fa-solid fa-list-check, style: ghost }
+
+cards:
+  eyebrow: 文档导览
+  title: 从原始需求到分阶段实测验收
+  columns: 2
+  items:
+    - title: 原始需求记录
+      desc: 逐条还原 7 项核心功能诉求、用户补充拍板决策（平铺版本文件、Alt+Space）与非目标边界。
+      icon: fa-solid fa-clipboard-list
+      url: docs/requirements/
+    - title: 架构与方案 Spec
+      desc: 承重主干、模块边界、SQLite 数据契约、JS 插件协议与 7 大功能模块详细设计。
+      icon: fa-solid fa-diagram-project
+      url: docs/spec/
+    - title: 方案复审记录
+      desc: 对照 MyGo v1.0.0-beta.13 真实 API、跨平台差异、风控合规与性能边界的逐项审查与修订。
+      icon: fa-solid fa-magnifying-glass-chart
+      url: docs/review/
+    - title: 分阶段开发进度台账
+      desc: 拆分为 8 个可独立开发、测试、调试与验收的增量阶段，逐阶段闭环推进。
+      icon: fa-solid fa-bars-progress
+      url: docs/progress/
+
+cta:
+  title: 全部 7 项核心需求已分阶段验收交付，三端纯 Go 零 CGO 可直接构建运行。
+  text: 从原始需求、架构 Spec、方案复审到 8 个增量阶段的自动化测试与实机浏览器验收均已完整留档。
+  label: 查看全阶段验收台账
+  url: docs/progress/
+  style: primary

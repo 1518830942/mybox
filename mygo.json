@@ -1,0 +1,13 @@
+{
+  "name": "MyBox",
+  "slug": "mybox",
+  "identifier": "com.local.mybox",
+  "version": "0.1.0",
+  "frontendDist": "frontend/dist",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true
+    }
+  }
+}

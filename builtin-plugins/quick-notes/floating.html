@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>悬浮便签</title>
+    <style>
+      :root {
+        --bg: #fffdf5;
+        --text: #1e293b;
+        --muted: #64748b;
+      }
+      :root[data-theme="dark"] {
+        --bg: #1b2230;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      }
+      textarea {
+        width: 100%;
+        height: 100%;
+        border: none;
+        outline: none;
+        resize: none;
+        padding: 10px 12px;
+        background: transparent;
+        color: var(--text);
+        font-size: 13.5px;
+        line-height: 1.55;
+        font-family: inherit;
+      }
+    </style>
+  </head>
+  <body>
+    <textarea id="float-editor" placeholder="便签置顶中，直接输入即时保存…"></textarea>
+    <script>
+      const ed = document.getElementById('float-editor');
+      let timer = null;
+
+      async function load() {
+        const val = await window.utools.dbStorage.getItem('content').catch(() => '');
+        if (typeof val === 'string') ed.value = val;
+      }
+
+      ed.addEventListener('input', () => {
+        clearTimeout(timer);
+        timer = setTimeout(async () => {
+          await window.utools.dbStorage.setItem('content', ed.value).catch(() => {});
+          window.utools.postToWindow('plugin:quick-notes', 'note-updated', { text: ed.value }).catch(() => {});
+        }, 200);
+      });
+
+      window.utools.onWindowMessage((event, payload) => {
+        if (event === 'note-updated' && payload && typeof payload.text === 'string' && payload.text !== ed.value) {
+          ed.value = payload.text;
+        }
+      });
+
+      load();
+    </script>
+  </body>
+</html>
