@@ -1,27 +1,21 @@
 {
   "id": "bili-music",
   "name": "B 站音乐",
-  "version": "1.0.0",
-  "description": "搜索 B 站音乐与视频原声，支持队列播放、一键转待办与桌面置顶迷你音乐悬浮窗",
-  "main": "index.html",
+  "version": "2.0.0",
+  "description": "搜索 Bilibili 音乐、歌单、Live 与翻唱，支持原生迷你悬浮播放器、队列切歌与一键加入待办。",
+  "main": "main.js",
   "permissions": [
     "http:bilibili.com",
     "floatingWindow",
     "storage",
-    "todo"
+    "todo",
+    "audio"
   ],
   "features": [
     {
       "code": "bili-music",
-      "explain": "搜索 B 站音乐并在迷你悬浮窗播放",
-      "cmds": [
-        "B站音乐",
-        "b站音乐",
-        "bilibili",
-        "听歌",
-        "music",
-        "bz"
-      ]
+      "explain": "搜索 B 站音乐并打开迷你悬浮窗",
+      "cmds": ["b站音乐", "b站", "音乐", "听歌", "bz", "bili", "music"]
     }
   ]
 }

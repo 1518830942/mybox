@@ -1,15 +1,15 @@
 {
   "id": "quick-notes",
-  "name": "快捷便签",
-  "version": "1.0.0",
-  "description": "随手记录灵感草稿，支持本地持久化、一键转待办与桌面置顶悬浮便签窗",
-  "main": "index.html",
-  "permissions": ["storage", "floatingWindow", "todo", "clipboard"],
+  "name": "速记便签",
+  "version": "2.0.0",
+  "description": "随手记录灵感与临时草稿，支持独立数据持久化、悬浮置顶窗口与一键转入待办。",
+  "main": "main.js",
+  "permissions": ["storage", "floatingWindow", "todo"],
   "features": [
     {
       "code": "quick-notes",
-      "explain": "打开快捷便签并支持置顶悬浮窗",
-      "cmds": ["便签", "bianqian", "bq", "note"]
+      "explain": "打开速记便签",
+      "cmds": ["便签", "速记", "bq", "note", "notes"]
     }
   ]
 }

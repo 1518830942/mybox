@@ -11,27 +11,38 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 	"github.com/local/mybox/internal/service/apps"
 	"github.com/local/mybox/internal/service/settings"
 )
 
 const (
-	PanelWidth  = 760
-	PanelHeight = 540
+	PanelWidth  = 780
+	PanelHeight = 580
 )
 
-// Shell owns the MyGo desktop lifecycle: single instance, tray, global shortcut,
-// and the main launcher panel window.
+// Shell owns the pure-Go MyGo Native UI desktop lifecycle: single instance, system tray,
+// global Alt+Space shortcut, native frameless launcher panel, and OS file drop forwarding.
 type Shell struct {
-	mu          sync.RWMutex
-	panel       *mygo.Window
-	tray        *mygo.Tray
-	settings    *settings.Service
-	apps        *apps.Service
-	quitting    bool
-	pinned      bool
-	devURL      string
-	onReadyHook func()
+	mu           sync.RWMutex
+	panel        *mygo.Window
+	tray         *mygo.Tray
+	settings     *settings.Service
+	apps         *apps.Service
+	viewFn       func()
+	quitting     bool
+	pinned       bool
+	onReadyHook  func()
+	onFileDropFn func(paths []string)
+}
+
+// NewShell constructs the pure Native UI desktop shell coordinator.
+func NewShell(settingsSvc *settings.Service, appsSvc *apps.Service, viewFn func()) *Shell {
+	return &Shell{
+		settings: settingsSvc,
+		apps:     appsSvc,
+		viewFn:   viewFn,
+	}
 }
 
 // SetOnReadyHook registers an optional callback executed once MyGo App is ready.
@@ -41,54 +52,14 @@ func (s *Shell) SetOnReadyHook(fn func()) {
 	s.mu.Unlock()
 }
 
-// NewShell constructs the desktop shell coordinator.
-func NewShell(settingsSvc *settings.Service, appsSvc *apps.Service, devURL string) *Shell {
-	return &Shell{
-		settings: settingsSvc,
-		apps:     appsSvc,
-		devURL:   devURL,
-	}
+// SetOnFileDrop registers a callback that receives OS file paths dropped onto the launcher panel.
+func (s *Shell) SetOnFileDrop(fn func(paths []string)) {
+	s.mu.Lock()
+	s.onFileDropFn = fn
+	s.mu.Unlock()
 }
 
-// WindowService is bound to the frontend via mygo.Bind so the page can hide or pin the panel.
-type WindowService struct {
-	shell *Shell
-}
-
-// WindowState represents current launcher window flags.
-type WindowState struct {
-	Pinned bool `json:"pinned"`
-}
-
-// NewWindowService creates the bound window controller.
-func NewWindowService(sh *Shell) *WindowService { return &WindowService{shell: sh} }
-
-// Hide hides the launcher panel.
-func (w *WindowService) Hide() {
-	if w.shell != nil {
-		w.shell.Hide()
-	}
-}
-
-// SetPinned pins/unpins the panel so blur events won't hide it during drag/edit workflows.
-func (w *WindowService) SetPinned(pinned bool) WindowState {
-	if w.shell != nil {
-		w.shell.SetPinned(pinned)
-	}
-	return w.GetState()
-}
-
-// GetState returns the panel state.
-func (w *WindowService) GetState() WindowState {
-	if w.shell == nil {
-		return WindowState{}
-	}
-	w.shell.mu.RLock()
-	defer w.shell.mu.RUnlock()
-	return WindowState{Pinned: w.shell.pinned}
-}
-
-// Run starts the MyGo desktop application event loop.
+// Run starts the MyGo native desktop application event loop.
 func (s *Shell) Run() error {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
@@ -115,7 +86,7 @@ func (s *Shell) Run() error {
 	return mygo.App.Run()
 }
 
-// Show positions the panel on the active cursor screen and brings it up.
+// Show positions the native launcher panel on the active cursor screen and brings it forward.
 func (s *Shell) Show() {
 	if s.panel == nil {
 		return
@@ -158,7 +129,7 @@ func (s *Shell) Toggle() {
 	}
 }
 
-// SetPinned toggles temporary pin mode.
+// SetPinned toggles temporary pin mode so blur events won't hide the panel during edits/drops.
 func (s *Shell) SetPinned(v bool) {
 	s.mu.Lock()
 	s.pinned = v
@@ -166,10 +137,6 @@ func (s *Shell) SetPinned(v bool) {
 }
 
 func (s *Shell) ready() {
-	entryURL := "/"
-	if s.devURL != "" {
-		entryURL = s.devURL
-	}
 	s.panel = mygo.NewWindow(mygo.WindowOptions{
 		Title:        "MyBox",
 		Panel:        true,
@@ -180,9 +147,9 @@ func (s *Shell) ready() {
 		CornerRadius: 16,
 		Width:        PanelWidth,
 		Height:       PanelHeight,
-		MinWidth:     420,
-		MinHeight:    380,
-		URL:          entryURL,
+		MinWidth:     390,
+		MinHeight:    420,
+		Content:      ui.View(s.viewFn),
 	})
 
 	s.panel.OnClose(func(e *mygo.CloseEvent) {
@@ -209,6 +176,12 @@ func (s *Shell) ready() {
 	s.panel.OnFileDrop(func(e *mygo.FileDropEvent) {
 		if e != nil && len(e.Paths) > 0 {
 			s.panel.Focus()
+			s.mu.RLock()
+			fn := s.onFileDropFn
+			s.mu.RUnlock()
+			if fn != nil {
+				fn(e.Paths)
+			}
 		}
 	})
 
@@ -239,7 +212,6 @@ func (s *Shell) rebindShortcut(oldShortcut, newShortcut string) error {
 		mygo.GlobalShortcut.Unregister(oldShortcut)
 	}
 	if err := mygo.GlobalShortcut.Register(newShortcut, s.Toggle); err != nil {
-		// Restore old shortcut on failure so user is not left without a hotkey.
 		if oldShortcut != "" {
 			_ = mygo.GlobalShortcut.Register(oldShortcut, s.Toggle)
 		}
@@ -302,7 +274,6 @@ func trayIcon() []byte {
 	if runtime.GOOS == "darwin" {
 		ink = color.NRGBA{R: 0, G: 0, B: 0, A: 255}
 	}
-	// Clean rounded box + search dot monogram.
 	draw.Draw(img, image.Rect(5, 5, 27, 8), image.NewUniform(ink), image.Point{}, draw.Src)
 	draw.Draw(img, image.Rect(5, 24, 27, 27), image.NewUniform(ink), image.Point{}, draw.Src)
 	draw.Draw(img, image.Rect(5, 5, 8, 27), image.NewUniform(ink), image.Point{}, draw.Src)

@@ -6,16 +6,14 @@ import (
 	"flag"
 	"io/fs"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/local/mybox/internal/desktop"
-	"github.com/local/mybox/internal/devbridge"
 	"github.com/local/mybox/internal/media"
+	"github.com/local/mybox/internal/nativeui"
 	"github.com/local/mybox/internal/service/apps"
 	"github.com/local/mybox/internal/service/favorites"
 	"github.com/local/mybox/internal/service/filesearch"
@@ -25,9 +23,6 @@ import (
 	"github.com/local/mybox/internal/service/vault"
 	"github.com/local/mybox/internal/store"
 )
-
-//go:embed all:frontend/dist
-var embeddedFrontend embed.FS
 
 //go:embed all:builtin-plugins
 var embeddedBuiltinPlugins embed.FS
@@ -41,11 +36,8 @@ func defaultDataDir() string {
 }
 
 func main() {
-	webDev := flag.Bool("web-dev", false, "Run local HTTP JSON-RPC + static UI preview server without desktop GUI loop")
-	addr := flag.String("addr", "127.0.0.1:18420", "Listen address in --web-dev mode")
 	dataDir := flag.String("data-dir", "", "Override local SQLite data directory")
 	indexRootsFlag := flag.String("index-roots", "", "Optional comma-separated initial index roots")
-	devURL := flag.String("dev-url", "", "Optional Vite dev server URL for MyGo desktop window")
 	flag.Parse()
 
 	dir := *dataDir
@@ -74,14 +66,7 @@ func main() {
 		log.Fatalf("init settings service: %v", err)
 	}
 
-	var provider apps.Provider = apps.MyGoProvider{}
-	var watcher filesearch.Watcher = filesearch.MyGoWatcher{}
-	if *webDev {
-		provider = apps.OSFallbackProvider{}
-		watcher = filesearch.PeriodicWatcher{Interval: 10 * time.Second}
-	}
-
-	appsSvc, err := apps.New(st, mediaSrv, provider)
+	appsSvc, err := apps.New(st, mediaSrv, apps.MyGoProvider{})
 	if err != nil {
 		log.Fatalf("init apps service: %v", err)
 	}
@@ -97,8 +82,8 @@ func main() {
 
 	fileSvc, err := filesearch.New(st, filesearch.Options{
 		DefaultRoots: defaultRoots,
-		Watcher:      watcher,
-		SkipAutoScan: !*webDev,
+		Watcher:      filesearch.MyGoWatcher{},
+		SkipAutoScan: true,
 	})
 	if err != nil {
 		log.Fatalf("init filesearch service: %v", err)
@@ -107,72 +92,51 @@ func main() {
 
 	vaultSvc := vault.New(st)
 
-	var clipReader todo.ClipboardReader = todo.MyGoClipboard{}
-	if *webDev {
-		clipReader = nil
-	}
-	todoSvc, err := todo.New(st, mediaSrv, clipReader)
+	todoSvc, err := todo.New(st, mediaSrv, todo.MyGoClipboard{})
 	if err != nil {
 		log.Fatalf("init todo service: %v", err)
 	}
 
-	var favScanner favorites.ScannerDriver = favorites.NewMyGoScanner()
-	if *webDev {
-		favScanner = nil
-	}
-	favSvc := favorites.New(st, todoSvc, favorites.Options{Scanner: favScanner})
+	favSvc := favorites.New(st, todoSvc, favorites.Options{})
 
 	builtinPluginsFS, _ := fs.Sub(embeddedBuiltinPlugins, "builtin-plugins")
-	var floatDriver plugins.FloatingDriver = plugins.NewMyGoFloatingDriver(*devURL)
-	if *webDev {
-		floatDriver = nil
-	}
 	pluginSvc, err := plugins.New(st, mediaSrv, todoSvc, plugins.Options{
 		BuiltinFS: builtinPluginsFS,
-		Floating:  floatDriver,
 	})
 	if err != nil {
 		log.Fatalf("init plugins service: %v", err)
 	}
 
-	shell := desktop.NewShell(settingsSvc, appsSvc, *devURL)
-	winSvc := desktop.NewWindowService(shell)
+	uiApp := nativeui.New(nativeui.Services{
+		Settings:  settingsSvc,
+		Apps:      appsSvc,
+		Files:     fileSvc,
+		Vault:     vaultSvc,
+		Todo:      todoSvc,
+		Favorites: favSvc,
+		Plugins:   pluginSvc,
+	})
+	pluginSvc.SetFloatingDriver(nativeui.NewFloatingDriver(uiApp))
 
-	distFS, _ := fs.Sub(embeddedFrontend, "frontend/dist")
-
-	if *webDev {
-		settingsSvc.SetShortcutStatus(settingsSvc.CurrentConfig().Shortcut, true, "")
-		if count, err := appsSvc.Refresh(); err != nil {
-			log.Printf("initial app scan warning: %v", err)
-		} else {
-			log.Printf("indexed %d installed applications", count)
-		}
-		bridge := devbridge.New(settingsSvc, appsSvc, fileSvc, vaultSvc, todoSvc, favSvc, pluginSvc, winSvc, distFS)
-		log.Printf("MyBox web preview listening on http://%s (data: %s)", *addr, dir)
-		srv := &http.Server{
-			Addr:              *addr,
-			Handler:           bridge.Handler(),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		if err := srv.ListenAndServe(); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
+	shell := desktop.NewShell(settingsSvc, appsSvc, uiApp.MainView)
+	uiApp.SetWindowHooks(shell.Hide, shell.SetPinned)
+	shell.SetOnFileDrop(uiApp.ReceiveDroppedFiles)
 
 	fileSvc.SetOnOpenAction(shell.Hide)
 	vaultSvc.SetOnOpenAction(shell.Hide)
 	todoSvc.SetOnOpenAction(shell.Hide)
+
 	shell.SetOnReadyHook(func() {
 		go func() {
+			if _, err := appsSvc.Refresh(); err != nil {
+				log.Printf("initial app scan warning: %v", err)
+			}
 			if err := fileSvc.RebuildIndex(); err != nil {
 				log.Printf("initial file index error: %v", err)
 			}
+			uiApp.RefreshAll()
 		}()
 	})
-
-	mygo.SetFrontend(distFS)
-	desktop.BindAll(settingsSvc, appsSvc, fileSvc, vaultSvc, todoSvc, favSvc, pluginSvc, winSvc)
 
 	if err := shell.Run(); err != nil {
 		log.Fatal(err)

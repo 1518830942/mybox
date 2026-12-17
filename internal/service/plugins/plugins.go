@@ -1,9 +1,10 @@
 package plugins
 
 import (
-	"bytes"
 	"context"
+	"crypto/md5"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +23,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/local/mybox/internal/media"
 	"github.com/local/mybox/internal/netutil"
 	"github.com/local/mybox/internal/pinyin"
@@ -37,26 +37,23 @@ type Feature struct {
 	Cmds    []string `json:"cmds"`
 }
 
-// Manifest is the Grade 1 plugin.json schema.
+// Manifest is the plugin.json schema for pure-Go Goja native JS plugins.
 type Manifest struct {
 	ID          string    `json:"id"`
 	Name        string    `json:"name"`
 	Version     string    `json:"version"`
 	Description string    `json:"description"`
-	Logo        string    `json:"logo,omitempty"`
 	Main        string    `json:"main"`
 	Permissions []string  `json:"permissions,omitempty"`
 	Features    []Feature `json:"features"`
 }
 
-// PluginInfo is the DTO returned to the frontend Plugin Manager & Command Palette.
+// PluginInfo is the DTO returned to the native Plugin Manager & Command Palette.
 type PluginInfo struct {
 	Manifest    Manifest `json:"manifest"`
 	Enabled     bool     `json:"enabled"`
 	IsBuiltin   bool     `json:"isBuiltin"`
 	InstallPath string   `json:"installPath"`
-	MainURL     string   `json:"mainUrl"`
-	LogoURL     string   `json:"logoUrl,omitempty"`
 	InstalledAt int64    `json:"installedAt"`
 }
 
@@ -64,14 +61,13 @@ type PluginInfo struct {
 type CommandMatch struct {
 	PluginID    string `json:"pluginId"`
 	PluginName  string `json:"pluginName"`
-	LogoURL     string `json:"logoUrl,omitempty"`
 	FeatureCode string `json:"featureCode"`
 	Explain     string `json:"explain"`
 	MatchedCmd  string `json:"matchedCmd"`
 	Score       int    `json:"score"`
 }
 
-// HTTPRequest describes a proxied CORS-free request made by a plugin via utools.httpRequest.
+// HTTPRequest describes a proxied request made by a plugin via utools.httpRequest.
 type HTTPRequest struct {
 	URL      string            `json:"url"`
 	Method   string            `json:"method,omitempty"`
@@ -87,50 +83,111 @@ type HTTPResponse struct {
 	Body    string            `json:"body"`
 }
 
-// FloatingWindowOptions configures a plugin-spawned floating window.
+// PluginAction describes a native button rendered by a JS plugin.
+type PluginAction struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Primary bool   `json:"primary,omitempty"`
+}
+
+// PluginSearchBar configures an optional in-plugin native search bar with quick chips.
+type PluginSearchBar struct {
+	Placeholder string   `json:"placeholder,omitempty"`
+	Value       string   `json:"value,omitempty"`
+	ButtonLabel string   `json:"buttonLabel,omitempty"`
+	Chips       []string `json:"chips,omitempty"`
+}
+
+// PluginBanner shows a highlighted status banner (e.g. currently playing track).
+type PluginBanner struct {
+	Text        string `json:"text"`
+	ActionID    string `json:"actionId,omitempty"`
+	ActionLabel string `json:"actionLabel,omitempty"`
+}
+
+// PluginEditor renders a multi-line native text editor bound to the plugin.
+type PluginEditor struct {
+	Value       string `json:"value"`
+	Placeholder string `json:"placeholder,omitempty"`
+}
+
+// PluginListItem represents one native row rendered by a JS plugin (supports cover art & per-row actions).
+type PluginListItem struct {
+	ID       string         `json:"id"`
+	Title    string         `json:"title"`
+	Subtitle string         `json:"subtitle,omitempty"`
+	Badge    string         `json:"badge,omitempty"`
+	CoverURL string         `json:"coverUrl,omitempty"`
+	Actions  []PluginAction `json:"actions,omitempty"`
+}
+
+// PluginView is the complete declarative native UI state emitted by a JS plugin via utools.render(...).
+type PluginView struct {
+	Title      string           `json:"title,omitempty"`
+	Status     string           `json:"status,omitempty"`
+	Actions    []PluginAction   `json:"actions,omitempty"`
+	Search     *PluginSearchBar `json:"search,omitempty"`
+	Banner     *PluginBanner    `json:"banner,omitempty"`
+	Editor     *PluginEditor    `json:"editor,omitempty"`
+	Items      []PluginListItem `json:"items,omitempty"`
+	EmptyTitle string           `json:"emptyTitle,omitempty"`
+	EmptySub   string           `json:"emptySub,omitempty"`
+}
+
+// MusicTrack describes a playable Bilibili audio track shared between the plugin and native mini player.
+type MusicTrack struct {
+	BVID     string `json:"bvid"`
+	CID      int64  `json:"cid,omitempty"`
+	Title    string `json:"title"`
+	Author   string `json:"author"`
+	Duration string `json:"duration"`
+	Play     int64  `json:"play,omitempty"`
+	Pic      string `json:"pic,omitempty"`
+	CoverURL string `json:"coverUrl,omitempty"`
+	AudioURL string `json:"audioUrl,omitempty"`
+}
+
+// MusicState tracks the active playlist & playing track for the native mini floating music window.
+type MusicState struct {
+	Queue   []MusicTrack `json:"queue"`
+	Index   int          `json:"index"`
+	Playing bool         `json:"playing"`
+}
+
+// FloatingWindowOptions configures a plugin-spawned native floating window.
 type FloatingWindowOptions struct {
 	ID          string `json:"id"`
-	Entry       string `json:"entry"`
+	Kind        string `json:"kind"` // "music" | "editor" | "view"
 	Title       string `json:"title,omitempty"`
 	Width       int    `json:"width,omitempty"`
 	Height      int    `json:"height,omitempty"`
 	AlwaysOnTop bool   `json:"alwaysOnTop,omitempty"`
-	Data        any    `json:"data,omitempty"`
+	Text        string `json:"text,omitempty"`
 }
 
-// FloatingWindowState describes a currently open plugin floating window.
+// FloatingWindowState describes an open native floating window owned by a plugin.
 type FloatingWindowState struct {
-	ID          string `json:"id"`
-	PluginID    string `json:"pluginId"`
-	PluginName  string `json:"pluginName"`
-	Title       string `json:"title"`
-	Entry       string `json:"entry"`
-	EntryURL    string `json:"entryUrl"`
-	Width       int    `json:"width"`
-	Height      int    `json:"height"`
-	AlwaysOnTop bool   `json:"alwaysOnTop"`
-	Data        any    `json:"data,omitempty"`
-	UpdatedAt   int64  `json:"updatedAt"`
+	ID          string     `json:"id"`
+	PluginID    string     `json:"pluginId"`
+	PluginName  string     `json:"pluginName"`
+	Kind        string     `json:"kind"`
+	Title       string     `json:"title"`
+	Width       int        `json:"width"`
+	Height      int        `json:"height"`
+	AlwaysOnTop bool       `json:"alwaysOnTop"`
+	Text        string     `json:"text,omitempty"`
+	View        PluginView `json:"view,omitempty"`
+	UpdatedAt   int64      `json:"updatedAt"`
 }
 
-// WindowMessage is queued for cross-window plugin messaging (main plugin <-> floating window).
-type WindowMessage struct {
-	Seq      int64  `json:"seq"`
-	TargetID string `json:"targetId"`
-	Event    string `json:"event"`
-	Payload  any    `json:"payload"`
-}
-
-// FloatingDriver abstracts native desktop floating windows (MyGo) vs browser preview overlay.
+// FloatingDriver abstracts native MyGo UI floating windows so unit tests stay headless-safe.
 type FloatingDriver interface {
 	OpenOrUpdate(state FloatingWindowState) error
-	Resize(windowID string, width, height int) error
 	Close(windowID string) error
 }
 
 type loadedPlugin struct {
-	info Manifest
-	// Exactly one of dirPath (disk) or embedFS (embedded builtin) is set.
+	info        Manifest
 	dirPath     string
 	embedFS     fs.FS
 	enabled     bool
@@ -138,23 +195,28 @@ type loadedPlugin struct {
 	installedAt int64
 }
 
-// Service manages uTools-compatible JS plugin discovery, sandboxing, permissions, KV storage,
-// proxied HTTP requests, and native floating windows.
+// Service manages uTools-compatible pure-Go JS plugins (Goja), isolated KV storage,
+// domain-allowlisted HTTP requests, Bilibili loopback audio streaming, and native floating windows.
 type Service struct {
-	mu           sync.RWMutex
-	store        *store.Store
-	media        *media.Server
-	todoSvc      *todo.Service
-	floating     FloatingDriver
-	pluginsDir   string
-	builtinFS    fs.FS
-	plugins      map[string]*loadedPlugin
-	windows      map[string]FloatingWindowState
-	msgSeq       int64
-	messages     []WindowMessage
-	directHTTP   *http.Client
-	proxyHTTP    *http.Client
-	biliProxy    *biliMediaProxy
+	mu              sync.RWMutex
+	store           *store.Store
+	media           *media.Server
+	todoSvc         *todo.Service
+	floating        FloatingDriver
+	pluginsDir      string
+	builtinFS       fs.FS
+	plugins         map[string]*loadedPlugin
+	vms             map[string]*pluginVM
+	views           map[string]PluginView
+	windows         map[string]FloatingWindowState
+	musicState      MusicState
+	directHTTP      *http.Client
+	proxyHTTP       *http.Client
+	biliProxy       *biliMediaProxy
+	onViewChange    func(pluginID string, view PluginView)
+	onMusicChange   func(st MusicState, autoPlay bool)
+	onFloatingEvent func(windows []FloatingWindowState)
+	onTodoAdded     func()
 }
 
 // Options configures Plugins Service.
@@ -165,8 +227,7 @@ type Options struct {
 
 var validPluginIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9\-_]{1,48}$`)
 
-// New initializes the JS plugin engine, loads builtin & user-installed plugins, and mounts
-// token-protected static & SDK routes on mediaSrv.
+// New initializes the pure-Go Goja JS plugin engine and mounts loopback Bilibili audio/cover proxy routes.
 func New(st *store.Store, mediaSrv *media.Server, todoSvc *todo.Service, opts Options) (*Service, error) {
 	pluginsDir := filepath.Join(st.DataDir(), "plugins")
 	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
@@ -181,15 +242,16 @@ func New(st *store.Store, mediaSrv *media.Server, todoSvc *todo.Service, opts Op
 		pluginsDir: pluginsDir,
 		builtinFS:  opts.BuiltinFS,
 		plugins:    make(map[string]*loadedPlugin),
+		vms:        make(map[string]*pluginVM),
+		views:      make(map[string]PluginView),
 		windows:    make(map[string]FloatingWindowState),
+		musicState: MusicState{Index: -1},
 		directHTTP: netutil.DirectClient(15 * time.Second),
 		proxyHTTP:  netutil.SystemProxyClient(15 * time.Second),
 		biliProxy:  newBiliMediaProxy(),
 	}
 
 	if mediaSrv != nil {
-		mediaSrv.HandleTokenized("/plugin-sdk.js", s.handleSDKJS)
-		mediaSrv.HandleTokenized("/plugins/", s.handlePluginAsset)
 		mediaSrv.HandleTokenized("/media/bili/audio", s.biliProxy.handleAudio)
 		mediaSrv.HandleTokenized("/media/bili/cover", s.biliProxy.handleCover)
 	}
@@ -200,11 +262,32 @@ func New(st *store.Store, mediaSrv *media.Server, todoSvc *todo.Service, opts Op
 	return s, nil
 }
 
-// Reload rescans builtin and user-installed plugin directories cleanly.
+// SetFloatingDriver installs the native MyGo floating window manager.
+func (s *Service) SetFloatingDriver(driver FloatingDriver) {
+	s.mu.Lock()
+	s.floating = driver
+	s.mu.Unlock()
+}
+
+// SetHooks registers UI reactive callbacks for view updates, music state changes, floating windows, and todos.
+func (s *Service) SetHooks(
+	onView func(pluginID string, view PluginView),
+	onMusic func(st MusicState, autoPlay bool),
+	onFloating func(windows []FloatingWindowState),
+	onTodo func(),
+) {
+	s.mu.Lock()
+	s.onViewChange = onView
+	s.onMusicChange = onMusic
+	s.onFloatingEvent = onFloating
+	s.onTodoAdded = onTodo
+	s.mu.Unlock()
+}
+
+// Reload rescans builtin and user-installed JS plugin directories cleanly.
 func (s *Service) Reload() error {
 	loaded := make(map[string]*loadedPlugin)
 
-	// Load persisted enable/disable states.
 	enabledMap := make(map[string]bool)
 	rows, err := s.store.DB().Query(`SELECT plugin_id, enabled FROM plugins_state`)
 	if err == nil {
@@ -218,7 +301,6 @@ func (s *Service) Reload() error {
 		rows.Close()
 	}
 
-	// 1. Load embedded first-party builtin plugins.
 	if s.builtinFS != nil {
 		entries, err := fs.ReadDir(s.builtinFS, ".")
 		if err == nil {
@@ -249,7 +331,6 @@ func (s *Service) Reload() error {
 		}
 	}
 
-	// 2. Load user-installed external plugins from ~/.mybox/plugins/.
 	userEntries, err := os.ReadDir(s.pluginsDir)
 	if err == nil {
 		for _, e := range userEntries {
@@ -261,7 +342,6 @@ func (s *Service) Reload() error {
 			if err != nil {
 				continue
 			}
-			// Do not let user directory silently override a builtin ID unless removed.
 			if _, exists := loaded[manifest.ID]; exists {
 				continue
 			}
@@ -286,6 +366,7 @@ func (s *Service) Reload() error {
 
 	s.mu.Lock()
 	s.plugins = loaded
+	s.vms = make(map[string]*pluginVM)
 	s.mu.Unlock()
 
 	for _, lp := range loaded {
@@ -322,12 +403,12 @@ func (s *Service) List() []PluginInfo {
 			}
 			return 1
 		}
-		return strings.Compare(strings.ToLower(a.Manifest.Name), strings.ToLower(b.Manifest.Name))
+		return strings.Compare(a.Manifest.Name, b.Manifest.Name)
 	})
 	return out
 }
 
-// SearchCommands matches enabled plugin features against launcher search input (including Pinyin).
+// SearchCommands matches enabled plugin features against launcher search input (including Pinyin & prefix args).
 func (s *Service) SearchCommands(query string) []CommandMatch {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -346,7 +427,6 @@ func (s *Service) SearchCommands(query string) []CommandMatch {
 		if !lp.enabled {
 			continue
 		}
-		info := s.toPluginInfoLocked(lp)
 		for _, feat := range lp.info.Features {
 			bestScore := 0
 			bestCmd := ""
@@ -372,7 +452,6 @@ func (s *Service) SearchCommands(query string) []CommandMatch {
 				matches = append(matches, CommandMatch{
 					PluginID:    lp.info.ID,
 					PluginName:  lp.info.Name,
-					LogoURL:     info.LogoURL,
 					FeatureCode: feat.Code,
 					Explain:     feat.Explain,
 					MatchedCmd:  bestCmd,
@@ -394,7 +473,7 @@ func (s *Service) SearchCommands(query string) []CommandMatch {
 	return matches
 }
 
-// InstallFromDir validates a local JS plugin directory containing plugin.json and copies it into ~/.mybox/plugins/.
+// InstallFromDir validates a local JS plugin directory containing plugin.json + main.js and installs it.
 func (s *Service) InstallFromDir(srcDir string) (PluginInfo, error) {
 	cleaned := strings.TrimSpace(srcDir)
 	if cleaned == "" {
@@ -417,29 +496,29 @@ func (s *Service) InstallFromDir(srcDir string) (PluginInfo, error) {
 	s.mu.RLock()
 	if existing, ok := s.plugins[manifest.ID]; ok && existing.isBuiltin {
 		s.mu.RUnlock()
-		return PluginInfo{}, fmt.Errorf("插件 ID「%s」与内置插件冲突，请更换 ID", manifest.ID)
+		return PluginInfo{}, fmt.Errorf("插件 ID %q 与内置插件冲突，请修改 plugin.json 中的 id", manifest.ID)
 	}
 	s.mu.RUnlock()
 
 	dstDir := filepath.Join(s.pluginsDir, manifest.ID)
 	_ = os.RemoveAll(dstDir)
 	if err := copyDir(abs, dstDir); err != nil {
-		return PluginInfo{}, fmt.Errorf("安装插件文件失败：%w", err)
+		return PluginInfo{}, fmt.Errorf("复制插件目录失败：%w", err)
 	}
 	if err := s.Reload(); err != nil {
 		return PluginInfo{}, err
 	}
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	lp, ok := s.plugins[manifest.ID]
+	s.mu.RUnlock()
 	if !ok {
-		return PluginInfo{}, errors.New("插件安装后未能加载")
+		return PluginInfo{}, errors.New("安装后加载插件失败")
 	}
 	return s.toPluginInfoLocked(lp), nil
 }
 
-// SetEnabled enables or disables a plugin and persists state.
+// SetEnabled toggles whether a plugin is enabled and closes any open floating windows if disabled.
 func (s *Service) SetEnabled(pluginID string, enabled bool) (PluginInfo, error) {
 	s.mu.Lock()
 	lp, ok := s.plugins[pluginID]
@@ -448,6 +527,9 @@ func (s *Service) SetEnabled(pluginID string, enabled bool) (PluginInfo, error) 
 		return PluginInfo{}, errors.New("未找到指定插件")
 	}
 	lp.enabled = enabled
+	if !enabled {
+		delete(s.vms, pluginID)
+	}
 	info := s.toPluginInfoLocked(lp)
 	s.mu.Unlock()
 
@@ -471,10 +553,12 @@ func (s *Service) Uninstall(pluginID string) error {
 	}
 	if lp.isBuiltin {
 		s.mu.Unlock()
-		return errors.New("内置插件不可卸载，可点击停用开关暂时关闭")
+		return errors.New("内置插件不可卸载，可点击停用暂时关闭")
 	}
 	dir := lp.dirPath
 	delete(s.plugins, pluginID)
+	delete(s.vms, pluginID)
+	delete(s.views, pluginID)
 	s.mu.Unlock()
 
 	s.closePluginFloatingWindows(pluginID)
@@ -495,11 +579,18 @@ func (s *Service) closePluginFloatingWindows(pluginID string) {
 			delete(s.windows, wid)
 		}
 	}
+	driver := s.floating
+	cb := s.onFloatingEvent
+	remaining := s.listFloatingLocked()
 	s.mu.Unlock()
-	if s.floating != nil {
+
+	if driver != nil {
 		for _, wid := range toClose {
-			_ = s.floating.Close(wid)
+			_ = driver.Close(wid)
 		}
+	}
+	if cb != nil {
+		cb(remaining)
 	}
 }
 
@@ -540,7 +631,7 @@ func (s *Service) StorageRemove(pluginID, key string) error {
 	return err
 }
 
-// PluginHTTPRequest performs a CORS-free HTTP request on behalf of pluginID after verifying domain permissions.
+// PluginHTTPRequest performs an allowlisted, redirect-guarded HTTP request on behalf of pluginID.
 func (s *Service) PluginHTTPRequest(pluginID string, req HTTPRequest) (HTTPResponse, error) {
 	u, err := url.Parse(strings.TrimSpace(req.URL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -574,7 +665,6 @@ func (s *Service) PluginHTTPRequest(pluginID string, req HTTPRequest) (HTTPRespo
 	if req.DirectCN || netutil.IsDomesticURL(req.URL) {
 		baseClient = s.directHTTP
 	}
-	// Re-validate every redirect hop against the plugin's declared HTTP domain allowlist (prevents redirect SSRF).
 	client := netutil.WithRedirectCheck(baseClient, func(nextReq *http.Request, via []*http.Request) error {
 		if len(via) >= 6 {
 			return errors.New("重定向次数过多")
@@ -620,7 +710,16 @@ func (s *Service) PluginAddTodo(pluginID string, req todo.QuickAddRequest) (todo
 	if req.SourceRef == "" {
 		req.SourceRef = pluginID
 	}
-	return s.todoSvc.QuickAdd(req)
+	item, err := s.todoSvc.QuickAdd(req)
+	if err == nil {
+		s.mu.RLock()
+		cb := s.onTodoAdded
+		s.mu.RUnlock()
+		if cb != nil {
+			cb()
+		}
+	}
+	return item, err
 }
 
 // OpenExternalURL opens an http(s) URL in the OS default browser.
@@ -639,12 +738,11 @@ func (s *Service) OpenExternalURL(rawURL string) error {
 	}
 }
 
-// CreateFloatingWindow opens or updates a floating window owned by pluginID.
+// CreateFloatingWindow opens or updates a native floating window owned by pluginID.
 func (s *Service) CreateFloatingWindow(pluginID string, opts FloatingWindowOptions) (FloatingWindowState, error) {
 	if err := s.requirePermission(pluginID, "floatingWindow"); err != nil {
 		return FloatingWindowState{}, err
 	}
-
 	s.mu.RLock()
 	lp, ok := s.plugins[pluginID]
 	s.mu.RUnlock()
@@ -656,16 +754,16 @@ func (s *Service) CreateFloatingWindow(pluginID string, opts FloatingWindowOptio
 	if winID == "" {
 		winID = pluginID + "-float"
 	}
-	entry := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(opts.Entry)), "/")
-	if entry == "" || entry == "." {
-		entry = lp.info.Main
+	kind := strings.TrimSpace(opts.Kind)
+	if kind == "" {
+		kind = "view"
 	}
 	w := opts.Width
-	if w < 220 {
+	if w < 240 {
 		w = 340
 	}
 	h := opts.Height
-	if h < 80 {
+	if h < 96 {
 		h = 180
 	}
 	title := strings.TrimSpace(opts.Title)
@@ -677,13 +775,12 @@ func (s *Service) CreateFloatingWindow(pluginID string, opts FloatingWindowOptio
 		ID:          winID,
 		PluginID:    pluginID,
 		PluginName:  lp.info.Name,
+		Kind:        kind,
 		Title:       title,
-		Entry:       entry,
-		EntryURL:    s.pluginAssetURL(pluginID, entry),
 		Width:       w,
 		Height:      h,
 		AlwaysOnTop: opts.AlwaysOnTop,
-		Data:        opts.Data,
+		Text:        opts.Text,
 		UpdatedAt:   time.Now().UnixMilli(),
 	}
 
@@ -693,51 +790,49 @@ func (s *Service) CreateFloatingWindow(pluginID string, opts FloatingWindowOptio
 		return FloatingWindowState{}, errors.New("悬浮窗 ID 已被其他插件占用")
 	}
 	s.windows[winID] = state
+	driver := s.floating
+	cb := s.onFloatingEvent
+	all := s.listFloatingLocked()
 	s.mu.Unlock()
 
-	if s.floating != nil {
-		if err := s.floating.OpenOrUpdate(state); err != nil {
+	if driver != nil {
+		if err := driver.OpenOrUpdate(state); err != nil {
 			return state, err
 		}
+	}
+	if cb != nil {
+		cb(all)
 	}
 	return state, nil
 }
 
-// ResizeFloatingWindow dynamically resizes an active plugin floating window.
-func (s *Service) ResizeFloatingWindow(windowID string, width, height int) (FloatingWindowState, error) {
-	s.mu.Lock()
-	st, ok := s.windows[windowID]
-	if !ok {
-		s.mu.Unlock()
-		return FloatingWindowState{}, errors.New("未找到指定悬浮窗")
-	}
-	st.Width = max(220, min(width, 960))
-	st.Height = max(80, min(height, 800))
-	st.UpdatedAt = time.Now().UnixMilli()
-	s.windows[windowID] = st
-	s.mu.Unlock()
-
-	if s.floating != nil {
-		_ = s.floating.Resize(windowID, st.Width, st.Height)
-	}
-	return st, nil
-}
-
-// CloseFloatingWindow closes an active plugin floating window.
+// CloseFloatingWindow closes an active native floating window.
 func (s *Service) CloseFloatingWindow(windowID string) error {
 	s.mu.Lock()
 	delete(s.windows, windowID)
+	driver := s.floating
+	cb := s.onFloatingEvent
+	all := s.listFloatingLocked()
 	s.mu.Unlock()
-	if s.floating != nil {
-		return s.floating.Close(windowID)
+
+	var err error
+	if driver != nil {
+		err = driver.Close(windowID)
 	}
-	return nil
+	if cb != nil {
+		cb(all)
+	}
+	return err
 }
 
 // ListFloatingWindows returns all currently open plugin floating windows.
 func (s *Service) ListFloatingWindows() []FloatingWindowState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.listFloatingLocked()
+}
+
+func (s *Service) listFloatingLocked() []FloatingWindowState {
 	out := make([]FloatingWindowState, 0, len(s.windows))
 	for _, st := range s.windows {
 		out = append(out, st)
@@ -748,7 +843,7 @@ func (s *Service) ListFloatingWindows() []FloatingWindowState {
 	return out
 }
 
-// GetFloatingWindow fetches one floating window state by ID (used by /floating/:id route).
+// GetFloatingWindow fetches one floating window state by ID.
 func (s *Service) GetFloatingWindow(windowID string) (FloatingWindowState, error) {
 	s.mu.RLock()
 	st, ok := s.windows[windowID]
@@ -759,35 +854,86 @@ func (s *Service) GetFloatingWindow(windowID string) (FloatingWindowState, error
 	return st, nil
 }
 
-// PostWindowMessage publishes an event payload to targetID (e.g. a floating window ID or plugin main ID).
-func (s *Service) PostWindowMessage(targetID, event string, payload any) WindowMessage {
-	s.mu.Lock()
-	s.msgSeq++
-	msg := WindowMessage{
-		Seq:      s.msgSeq,
-		TargetID: targetID,
-		Event:    event,
-		Payload:  payload,
-	}
-	s.messages = append(s.messages, msg)
-	if len(s.messages) > 200 {
-		s.messages = s.messages[len(s.messages)-200:]
-	}
-	s.mu.Unlock()
-	return msg
-}
-
-// PollWindowMessages retrieves messages addressed to targetID with seq > afterSeq.
-func (s *Service) PollWindowMessages(targetID string, afterSeq int64) []WindowMessage {
+// GetMusicState returns the current shared Bilibili music player state.
+func (s *Service) GetMusicState() MusicState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]WindowMessage, 0)
-	for _, m := range s.messages {
-		if m.TargetID == targetID && m.Seq > afterSeq {
-			out = append(out, m)
+	cp := s.musicState
+	cp.Queue = slices.Clone(s.musicState.Queue)
+	return cp
+}
+
+// UpdateMusicState updates the shared music playlist/playing state and notifies listeners.
+func (s *Service) UpdateMusicState(st MusicState, autoPlay bool) {
+	for i := range st.Queue {
+		if st.Queue[i].AudioURL == "" && st.Queue[i].BVID != "" {
+			st.Queue[i].AudioURL = s.BiliAudioURL(st.Queue[i].BVID, st.Queue[i].CID)
+		}
+		if st.Queue[i].CoverURL == "" && st.Queue[i].Pic != "" {
+			st.Queue[i].CoverURL = s.BiliCoverURL(st.Queue[i].Pic)
 		}
 	}
-	return out
+	s.mu.Lock()
+	s.musicState = st
+	cb := s.onMusicChange
+	s.mu.Unlock()
+
+	// Persist state under bili-music plugin storage if enabled.
+	if b, err := json.Marshal(st); err == nil {
+		_ = s.StorageSet("bili-music", "player_state_v1", string(b))
+	}
+	if cb != nil {
+		cb(st, autoPlay)
+	}
+}
+
+// BiliAudioURL builds the token-protected loopback URL for streaming a Bilibili track via native media engine.
+func (s *Service) BiliAudioURL(bvid string, cid int64) string {
+	if s.media == nil || bvid == "" {
+		return ""
+	}
+	u := fmt.Sprintf("%s/media/bili/audio?bvid=%s&token=%s", s.media.BaseURL(), url.QueryEscape(bvid), url.QueryEscape(s.media.Token()))
+	if cid > 0 {
+		u += fmt.Sprintf("&cid=%d", cid)
+	}
+	return u
+}
+
+// BiliCoverURL builds the token-protected loopback URL for fetching a Bilibili cover image cleanly.
+func (s *Service) BiliCoverURL(pic string) string {
+	if s.media == nil || pic == "" {
+		return ""
+	}
+	norm := strings.TrimSpace(pic)
+	if strings.HasPrefix(norm, "//") {
+		norm = "https:" + norm
+	} else if strings.HasPrefix(norm, "http://") {
+		norm = "https://" + norm[7:]
+	}
+	return fmt.Sprintf("%s/media/bili/cover?src=%s&token=%s", s.media.BaseURL(), url.QueryEscape(norm), url.QueryEscape(s.media.Token()))
+}
+
+// FetchImageBytes fetches an allowlisted loopback cover image into memory for native ui.DecodeImage.
+func (s *Service) FetchImageBytes(imgURL string) ([]byte, error) {
+	u, err := url.Parse(strings.TrimSpace(imgURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, errors.New("invalid image url")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.directHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("image status %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 }
 
 func (s *Service) requirePermission(pluginID, perm string) error {
@@ -830,104 +976,13 @@ func (s *Service) requireHTTPPermission(pluginID, host string) error {
 }
 
 func (s *Service) toPluginInfoLocked(lp *loadedPlugin) PluginInfo {
-	info := PluginInfo{
+	return PluginInfo{
 		Manifest:    lp.info,
 		Enabled:     lp.enabled,
 		IsBuiltin:   lp.isBuiltin,
 		InstallPath: lp.dirPath,
-		MainURL:     s.pluginAssetURL(lp.info.ID, lp.info.Main),
 		InstalledAt: lp.installedAt,
 	}
-	if lp.info.Logo != "" {
-		info.LogoURL = s.pluginAssetURL(lp.info.ID, lp.info.Logo)
-	}
-	return info
-}
-
-func (s *Service) pluginAssetURL(pluginID, relPath string) string {
-	if s.media == nil {
-		return ""
-	}
-	cleanRel := strings.TrimPrefix(path.Clean("/"+relPath), "/")
-	return fmt.Sprintf("%s/plugins/%s/%s?token=%s", s.media.BaseURL(), pluginID, cleanRel, s.media.Token())
-}
-
-func (s *Service) handleSDKJS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte(pluginSDKScript))
-}
-
-func (s *Service) handlePluginAsset(w http.ResponseWriter, r *http.Request) {
-	trimmed := strings.TrimPrefix(r.URL.Path, "/plugins/")
-	parts := strings.SplitN(trimmed, "/", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		http.NotFound(w, r)
-		return
-	}
-	pluginID := parts[0]
-	rel := path.Clean("/" + parts[1])
-	rel = strings.TrimPrefix(rel, "/")
-	if rel == "" || strings.HasPrefix(rel, "..") || strings.Contains(rel, "../") {
-		http.NotFound(w, r)
-		return
-	}
-
-	s.mu.RLock()
-	lp, ok := s.plugins[pluginID]
-	s.mu.RUnlock()
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-
-	var fsys fs.FS
-	if lp.embedFS != nil {
-		fsys = lp.embedFS
-	} else {
-		fsys = os.DirFS(lp.dirPath)
-	}
-
-	raw, err := fs.ReadFile(fsys, rel)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-
-	ext := strings.ToLower(path.Ext(rel))
-	switch ext {
-	case ".html", ".htm":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		sdkTag := fmt.Sprintf(`<script src="/plugin-sdk.js?token=%s"></script>`, s.media.Token())
-		injected := injectSDKTag(raw, sdkTag)
-		_, _ = w.Write(injected)
-		return
-	case ".js", ".mjs":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	case ".css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	case ".svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
-	case ".png":
-		w.Header().Set("Content-Type", "image/png")
-	case ".json":
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	}
-	_, _ = w.Write(raw)
-}
-
-func injectSDKTag(htmlBytes []byte, tag string) []byte {
-	lower := bytes.ToLower(htmlBytes)
-	if idx := bytes.Index(lower, []byte("<head>")); idx >= 0 {
-		pos := idx + len("<head>")
-		out := make([]byte, 0, len(htmlBytes)+len(tag)+1)
-		out = append(out, htmlBytes[:pos]...)
-		out = append(out, '\n')
-		out = append(out, tag...)
-		out = append(out, htmlBytes[pos:]...)
-		return out
-	}
-	return append([]byte(tag+"\n"), htmlBytes...)
 }
 
 func readManifestFS(fsys fs.FS) (Manifest, error) {
@@ -948,8 +1003,8 @@ func readManifestFS(fsys fs.FS) (Manifest, error) {
 	if m.Name == "" {
 		return Manifest{}, errors.New("plugin.json 缺少 name")
 	}
-	if m.Main == "" || m.Main == "." {
-		return Manifest{}, errors.New("plugin.json 缺少 main 入口页面")
+	if m.Main == "" || m.Main == "." || !strings.HasSuffix(strings.ToLower(m.Main), ".js") {
+		return Manifest{}, errors.New("plugin.json 的 main 必须为 .js 入口文件（如 main.js）")
 	}
 	if _, err := fs.Stat(fsys, m.Main); err != nil {
 		return Manifest{}, fmt.Errorf("插件入口文件 %s 不存在", m.Main)
@@ -981,174 +1036,7 @@ func copyDir(src, dst string) error {
 	})
 }
 
-// MyGoFloatingDriver creates native frameless, always-on-top, rounded MyGo floating windows
-// pointing to the trusted /floating/<id> shell (preserving --app-region: drag + resize while
-// isolating plugin code inside an iframe).
-type MyGoFloatingDriver struct {
-	mu      sync.Mutex
-	devURL  string
-	windows map[string]*mygo.Window
+func md5Hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
-
-// NewMyGoFloatingDriver constructs a desktop floating window manager.
-func NewMyGoFloatingDriver(devURL string) *MyGoFloatingDriver {
-	return &MyGoFloatingDriver{
-		devURL:  strings.TrimRight(devURL, "/"),
-		windows: make(map[string]*mygo.Window),
-	}
-}
-
-func (d *MyGoFloatingDriver) OpenOrUpdate(st FloatingWindowState) error {
-	d.mu.Lock()
-	if existing, ok := d.windows[st.ID]; ok && existing != nil {
-		existing.SetSize(st.Width, st.Height)
-		existing.SetAlwaysOnTop(st.AlwaysOnTop)
-		existing.Show()
-		existing.Focus()
-		d.mu.Unlock()
-		return nil
-	}
-	d.mu.Unlock()
-
-	targetURL := "/floating/" + url.PathEscape(st.ID)
-	if d.devURL != "" {
-		targetURL = d.devURL + targetURL
-	}
-
-	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:        st.Title,
-		URL:          targetURL,
-		Width:        st.Width,
-		Height:       st.Height,
-		Frameless:    true,
-		Transparent:  true,
-		AlwaysOnTop:  st.AlwaysOnTop,
-		Vibrancy:     mygo.VibrancyGlass,
-		CornerRadius: 14,
-		SkipTaskbar:  true,
-	})
-	win.OnClose(func(*mygo.CloseEvent) {
-		d.mu.Lock()
-		delete(d.windows, st.ID)
-		d.mu.Unlock()
-	})
-
-	d.mu.Lock()
-	d.windows[st.ID] = win
-	d.mu.Unlock()
-	return nil
-}
-
-func (d *MyGoFloatingDriver) Resize(windowID string, width, height int) error {
-	d.mu.Lock()
-	win := d.windows[windowID]
-	d.mu.Unlock()
-	if win != nil {
-		win.SetSize(width, height)
-	}
-	return nil
-}
-
-func (d *MyGoFloatingDriver) Close(windowID string) error {
-	d.mu.Lock()
-	win := d.windows[windowID]
-	delete(d.windows, windowID)
-	d.mu.Unlock()
-	if win != nil {
-		win.Close()
-	}
-	return nil
-}
-
-// pluginSDKScript is injected into plugin HTML pages, providing a clean uTools-compatible
-// window.utools & window.mybox API over postMessage to the trusted MyBox host shell.
-const pluginSDKScript = `(function () {
-  if (window.utools) return;
-  let seq = 0;
-  const pending = new Map();
-  let enterCb = null;
-  let outCb = null;
-  let subInputCb = null;
-  let msgCb = null;
-  let initialEnter = null;
-
-  function invoke(action, payload) {
-    return new Promise((resolve, reject) => {
-      const id = 'sdk_' + (++seq);
-      pending.set(id, { resolve, reject });
-      window.parent.postMessage({ __myboxPluginSDK: true, id, action, payload }, '*');
-    });
-  }
-
-  window.addEventListener('message', (ev) => {
-    const data = ev.data;
-    if (!data || !data.__myboxHostEvent) return;
-    if (data.type === 'response') {
-      const p = pending.get(data.id);
-      if (!p) return;
-      pending.delete(data.id);
-      if (data.error) p.reject(new Error(data.error));
-      else p.resolve(data.result);
-      return;
-    }
-    if (data.type === 'plugin-enter') {
-      initialEnter = data.payload;
-      if (enterCb) enterCb(data.payload);
-      return;
-    }
-    if (data.type === 'plugin-out') {
-      if (outCb) outCb();
-      return;
-    }
-    if (data.type === 'sub-input-change') {
-      if (subInputCb) subInputCb({ text: data.payload?.text ?? '' });
-      return;
-    }
-    if (data.type === 'window-message') {
-      if (msgCb) msgCb(data.payload?.event, data.payload?.payload);
-      return;
-    }
-    if (data.type === 'theme-change') {
-      document.documentElement.dataset.theme = data.payload?.theme || 'light';
-    }
-  });
-
-  const pageParams = new URLSearchParams(window.location.search || '');
-  const api = {
-    mediaBaseUrl: window.location.origin,
-    mediaToken: pageParams.get('token') || '',
-    onPluginEnter(cb) {
-      enterCb = cb;
-      if (initialEnter) cb(initialEnter);
-    },
-    onPluginOut(cb) { outCb = cb; },
-    setSubInput(cb, placeholder) {
-      subInputCb = cb;
-      return invoke('setSubInput', { placeholder: placeholder || '' });
-    },
-    removeSubInput() {
-      subInputCb = null;
-      return invoke('removeSubInput', {});
-    },
-    hideMainWindow() { return invoke('hideMainWindow', {}); },
-    showMainWindow() { return invoke('showMainWindow', {}); },
-    copyText(text) { return invoke('copyText', { text: String(text ?? '') }); },
-    shellOpenExternal(url) { return invoke('shellOpenExternal', { url }); },
-    addTodo(req) { return invoke('addTodo', req); },
-    httpRequest(req) { return invoke('httpRequest', req); },
-    createFloatingWindow(opts) { return invoke('createFloatingWindow', opts); },
-    resizeFloatingWindow(id, width, height) { return invoke('resizeFloatingWindow', { id, width, height }); },
-    closeFloatingWindow(id) { return invoke('closeFloatingWindow', { id }); },
-    postToWindow(targetId, event, payload) { return invoke('postToWindow', { targetId, event, payload }); },
-    onWindowMessage(cb) { msgCb = cb; },
-    dbStorage: {
-      getItem(key) { return invoke('storageGet', { key }); },
-      setItem(key, value) { return invoke('storageSet', { key, value: typeof value === 'string' ? value : JSON.stringify(value) }); },
-      removeItem(key) { return invoke('storageRemove', { key }); },
-    },
-  };
-
-  window.utools = api;
-  window.mybox = api;
-  window.parent.postMessage({ __myboxPluginSDK: true, action: 'ready' }, '*');
-})();`

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v2.0.0)"
         required: true
-        default: "v1.0.0"
+        default: "v2.0.0"
 
 permissions:
   contents: write
@@ -35,7 +35,7 @@ jobs:
         run: |
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "MyBox $TAG" --generate-notes
+              --title "MyBox $TAG (纯原生 UI · 零 WebView)" --generate-notes
           fi
 
   package:
@@ -62,26 +62,15 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install & build frontend
-        run: |
-          npm --prefix frontend ci
-          npm --prefix frontend run build
-
       - name: Install NSIS (for Windows setup.exe installer)
         if: matrix.name == 'Windows'
         run: sudo apt-get update && sudo apt-get install -y nsis
 
-      - name: Build release packages with MyGo
+      - name: Build pure-Go native packages with MyGo
         env:
           VERSION: ${{ needs.ensure-release.outputs.version }}
         run: |
-          go tool mygo build -skip-build-command -version "$VERSION" -platform "${{ matrix.platform }}"
+          go tool mygo build -version "$VERSION" -platform "${{ matrix.platform }}"
 
       - name: Collect & upload release assets
         env:

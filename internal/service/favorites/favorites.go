@@ -20,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/local/mybox/internal/netutil"
 	"github.com/local/mybox/internal/pinyin"
 	"github.com/local/mybox/internal/service/todo"
@@ -69,7 +68,7 @@ type ImportResult struct {
 	Items   []FavoriteItem `json:"items"`
 }
 
-// RawScannedItem is returned by the DOM extraction script executed inside the Untrusted scanner window.
+// RawScannedItem represents a candidate favorite extracted from share copy, bookmarks, or import sources.
 type RawScannedItem struct {
 	Title    string `json:"title"`
 	Author   string `json:"author"`
@@ -77,26 +76,18 @@ type RawScannedItem struct {
 	CoverURL string `json:"coverUrl"`
 }
 
-// ScannerDriver abstracts MyGo Untrusted WebView scanner windows so tests and --web-dev stay headless-safe.
-type ScannerDriver interface {
-	Open(platform, targetURL, title string) error
-	Scan(platform, extractorJS string) ([]RawScannedItem, error)
-}
-
-// Service manages Douyin / Zhihu / Xiaohongshu favorite scanning, import, deduplication, and todo conversion.
+// Service manages Douyin / Zhihu / Xiaohongshu favorite import, deduplication, stale reminders, and todo conversion.
 type Service struct {
-	mu          sync.Mutex
-	store       *store.Store
-	todoSvc     *todo.Service
-	scanner     ScannerDriver
-	directHTTP  *http.Client
-	fetchMeta   bool
-	nowFunc     func() time.Time
+	mu         sync.Mutex
+	store      *store.Store
+	todoSvc    *todo.Service
+	directHTTP *http.Client
+	fetchMeta  bool
+	nowFunc    func() time.Time
 }
 
 // Options configures Favorites Service.
 type Options struct {
-	Scanner          ScannerDriver
 	DisableMetaFetch bool // Skip live HTTP metadata fetch (for fast offline unit tests)
 }
 
@@ -123,44 +114,20 @@ func New(st *store.Store, todoSvc *todo.Service, opts Options) *Service {
 	return &Service{
 		store:      st,
 		todoSvc:    todoSvc,
-		scanner:    opts.Scanner,
 		directHTTP: netutil.DirectClient(4 * time.Second),
 		fetchMeta:  !opts.DisableMetaFetch,
 		nowFunc:    time.Now,
 	}
 }
 
-// OpenScanner opens an isolated Untrusted WebView window to the platform's official favorites page
-// so the user can log in normally without exposing credentials or breaking platform rules.
-func (s *Service) OpenScanner(platform string) error {
+// OpenOfficialSite opens the platform's official favorites page in the OS default browser (zero embedded WebView).
+func (s *Service) OpenOfficialSite(platform string) error {
 	p := normalizePlatform(platform)
 	info, ok := platformEntryURLs[p]
 	if !ok {
-		return fmt.Errorf("暂不支持该平台的内置网页扫描：%s", platform)
+		return fmt.Errorf("暂不支持该平台：%s", platform)
 	}
-	if s.scanner == nil {
-		return errors.New("当前处于浏览器预览模式，请启动桌面端 MyBox 使用内置网页扫描窗口，或直接使用下方「粘贴链接 / 导入书签」")
-	}
-	return s.scanner.Open(p, info.url, info.title)
-}
-
-// ScanActiveWindow extracts visible favorite cards from the currently open official scanner window.
-func (s *Service) ScanActiveWindow(platform string) (ImportResult, error) {
-	p := normalizePlatform(platform)
-	if _, ok := platformEntryURLs[p]; !ok {
-		return ImportResult{}, fmt.Errorf("不支持的平台：%s", platform)
-	}
-	if s.scanner == nil {
-		return ImportResult{}, errors.New("当前未运行桌面扫描窗口，请使用桌面端打开扫描窗或使用链接/书签导入")
-	}
-	rawItems, err := s.scanner.Scan(p, domExtractorJS(p))
-	if err != nil {
-		return ImportResult{}, err
-	}
-	if len(rawItems) == 0 {
-		return ImportResult{}, errors.New("当前页面未检测到可提取的收藏条目，请先确认已登录并滚动加载收藏列表后再点扫描")
-	}
-	return s.upsertBatch(p, rawItems, false)
+	return s.OpenURL(info.url)
 }
 
 // ImportTextOrLinks extracts URLs and titles from pasted Douyin/Zhihu/Xiaohongshu share text or URL lists.
@@ -643,107 +610,4 @@ func newID(prefix string) string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	return prefix + "_" + hex.EncodeToString(b)
-}
-
-// domExtractorJS returns a read-only DOM extraction snippet for each official platform favorites page.
-func domExtractorJS(platform string) string {
-	switch platform {
-	case "zhihu":
-		return `(() => {
-			const seen = new Set();
-			const out = [];
-			document.querySelectorAll('a[href*="/question/"], a[href*="/p/"], a[href*="/zvideo/"]').forEach(a => {
-				const url = a.href;
-				const title = (a.innerText || a.textContent || '').trim();
-				if (!url || title.length < 4 || seen.has(url)) return;
-				seen.add(url);
-				out.push({ title, author: '', url, coverUrl: '' });
-			});
-			return out.slice(0, 120);
-		})()`
-	case "xiaohongshu":
-		return `(() => {
-			const seen = new Set();
-			const out = [];
-			document.querySelectorAll('section.note-item, a[href*="/explore/"], a[href*="/discovery/item/"]').forEach(el => {
-				const link = el.tagName === 'A' ? el : el.querySelector('a[href*="/explore/"], a[href*="/discovery/item/"]');
-				if (!link || !link.href || seen.has(link.href)) return;
-				const titleEl = el.querySelector('.title, .footer .title, span');
-				const authorEl = el.querySelector('.author .name, .author-wrapper .name');
-				const imgEl = el.querySelector('img');
-				const title = (titleEl?.innerText || link.innerText || '').trim();
-				if (!title) return;
-				seen.add(link.href);
-				out.push({
-					title,
-					author: (authorEl?.innerText || '').trim(),
-					url: link.href,
-					coverUrl: imgEl?.src || ''
-				});
-			});
-			return out.slice(0, 120);
-		})()`
-	default: // douyin
-		return `(() => {
-			const seen = new Set();
-			const out = [];
-			document.querySelectorAll('a[href*="/video/"], a[href*="/note/"]').forEach(a => {
-				const url = a.href;
-				if (!url || seen.has(url)) return;
-				const img = a.querySelector('img');
-				const title = (a.innerText || img?.alt || '').trim().replace(/\s+/g, ' ');
-				if (!title) return;
-				seen.add(url);
-				out.push({ title, author: '', url, coverUrl: img?.src || '' });
-			});
-			return out.slice(0, 120);
-		})()`
-	}
-}
-
-// MyGoScanner manages isolated Untrusted WebView scanner windows in desktop mode.
-type MyGoScanner struct {
-	mu      sync.Mutex
-	windows map[string]*mygo.Window
-}
-
-// NewMyGoScanner constructs a desktop scanner driver backed by Untrusted MyGo windows.
-func NewMyGoScanner() *MyGoScanner {
-	return &MyGoScanner{windows: make(map[string]*mygo.Window)}
-}
-
-func (m *MyGoScanner) Open(platform, targetURL, title string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing, ok := m.windows[platform]; ok && existing != nil {
-		existing.Show()
-		existing.Focus()
-		return nil
-	}
-	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:  title,
-		Width:  1080,
-		Height: 740,
-		URL:    targetURL,
-		Page: mygo.PageOptions{
-			Untrusted: true,
-		},
-	})
-	win.OnClose(func(*mygo.CloseEvent) {
-		m.mu.Lock()
-		delete(m.windows, platform)
-		m.mu.Unlock()
-	})
-	m.windows[platform] = win
-	return nil
-}
-
-func (m *MyGoScanner) Scan(platform, extractorJS string) ([]RawScannedItem, error) {
-	m.mu.Lock()
-	win, ok := m.windows[platform]
-	m.mu.Unlock()
-	if !ok || win == nil {
-		return nil, errors.New("请先点击对应平台的「打开扫描窗」，登录并打开收藏页后再点击扫描")
-	}
-	return mygo.EvalAs[[]RawScannedItem](win.Page(), extractorJS)
 }

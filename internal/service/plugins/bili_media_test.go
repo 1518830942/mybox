@@ -187,7 +187,7 @@ func TestBuiltinBiliMusicManifestAndPrefixMatch(t *testing.T) {
 	}
 
 	// Verify disabling a plugin closes its open floating windows cleanly.
-	if _, err := svc.CreateFloatingWindow("bili-music", FloatingWindowOptions{ID: "bili-music-mini", Entry: "floating.html"}); err != nil {
+	if _, err := svc.CreateFloatingWindow("bili-music", FloatingWindowOptions{ID: "bili-music-mini", Kind: "music", Width: 360, Height: 146}); err != nil {
 		t.Fatalf("create floating window: %v", err)
 	}
 	if _, err := svc.SetEnabled("bili-music", false); err != nil {
@@ -222,11 +222,11 @@ func TestPluginHTTPRequestBlocksDisallowedRedirect(t *testing.T) {
 		"id": "redir-test",
 		"name": "Redirect Test",
 		"version": "1.0.0",
-		"main": "index.html",
+		"main": "main.js",
 		"permissions": ["http:127.0.0.1"],
 		"features": [{"code": "run", "explain": "test", "cmds": ["rt"]}]
 	}`), 0o644)
-	_ = os.WriteFile(dir+"/index.html", []byte(`<html></html>`), 0o644)
+	_ = os.WriteFile(dir+"/main.js", []byte(`utools.onPluginEnter(function(){});`), 0o644)
 
 	svc, err := New(st, m, nil, Options{})
 	if err != nil {
