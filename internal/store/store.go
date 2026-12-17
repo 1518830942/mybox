@@ -10,9 +10,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Store owns the single local SQLite database connection and schema migrations.
+// Store owns the local SQLite database connections (single writer + concurrent WAL reader pool)
+// and schema migrations.
 type Store struct {
 	db      *sql.DB
+	readDB  *sql.DB
 	dataDir string
 	dbPath  string
 }
@@ -23,8 +25,8 @@ func Open(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	dbPath := filepath.Join(dataDir, "mybox.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	writeDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8000)&_pragma=temp_store(MEMORY)", dbPath)
+	db, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -37,20 +39,44 @@ func Open(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
+	readDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=cache_size(-8000)&_pragma=temp_store(MEMORY)", dbPath)
+	readDB, err := sql.Open("sqlite", readDSN)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite reader pool: %w", err)
+	}
+	readDB.SetMaxOpenConns(4)
+	readDB.SetMaxIdleConns(4)
+	if err := readDB.Ping(); err != nil {
+		_ = readDB.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite reader pool: %w", err)
+	}
+
 	s := &Store{
 		db:      db,
+		readDB:  readDB,
 		dataDir: dataDir,
 		dbPath:  dbPath,
 	}
 	if err := s.migrate(context.Background()); err != nil {
+		_ = readDB.Close()
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
 	}
 	return s, nil
 }
 
-// DB exposes the underlying *sql.DB for domain services.
+// DB exposes the underlying write *sql.DB for domain services.
 func (s *Store) DB() *sql.DB { return s.db }
+
+// ReadDB exposes the concurrent WAL read-only *sql.DB pool so UI reads never stall behind writes.
+func (s *Store) ReadDB() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
 
 // DataDir returns the root directory holding mybox.db and managed subdirectories.
 func (s *Store) DataDir() string { return s.dataDir }
@@ -58,12 +84,22 @@ func (s *Store) DataDir() string { return s.dataDir }
 // DBPath returns the absolute path to mybox.db.
 func (s *Store) DBPath() string { return s.dbPath }
 
-// Close cleanly closes the SQLite database.
+// Close cleanly closes all SQLite database connections.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var err1, err2 error
+	if s.readDB != nil {
+		err1 = s.readDB.Close()
+	}
+	if s.db != nil {
+		err2 = s.db.Close()
+	}
+	if err2 != nil {
+		return err2
+	}
+	return err1
 }
 
 type migration struct {

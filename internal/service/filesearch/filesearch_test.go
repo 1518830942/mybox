@@ -119,7 +119,6 @@ func TestFileSearch10kLatency(t *testing.T) {
 
 	// Seed 10,000 realistic entries directly into in-memory index to benchmark pure query speed.
 	entries := make([]*indexedEntry, 0, 10000)
-	byPath := make(map[string]*indexedEntry, 10000)
 	for i := range 10000 {
 		name := fmt.Sprintf("project_report_%05d.docx", i)
 		if i == 7777 {
@@ -128,13 +127,8 @@ func TestFileSearch10kLatency(t *testing.T) {
 		full := fmt.Sprintf("/workspace/dept_%02d/%s", i%20, name)
 		e := buildEntry(full, name, filepath.Dir(full), false, int64(1024+i), time.Now().Unix(), "r1")
 		entries = append(entries, e)
-		byPath[full] = e
 	}
-	svc.mu.Lock()
-	svc.entries = entries
-	svc.byPath = byPath
-	svc.totalFiles = len(entries)
-	svc.mu.Unlock()
+	svc.replaceAllEntries(entries)
 
 	res := svc.Search(SearchQuery{Query: "cwjs ext:pdf"})
 	if len(res.Items) != 1 || res.Items[0].Name != "年度财务决算_v2.pdf" {
@@ -145,4 +139,83 @@ func TestFileSearch10kLatency(t *testing.T) {
 		t.Fatalf("10k search too slow: %.2f ms", res.ElapsedMs)
 	}
 	t.Logf("10,000-entry search latency (with -race if enabled): %.3f ms", res.ElapsedMs)
+}
+
+func TestFileSearchSubtreeDeleteFuzzyPathAndConcurrency(t *testing.T) {
+	rootDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(rootDir, "研发部", "子项目A", "核心架构_v1.pdf"), "a")
+	mustWriteFile(t, filepath.Join(rootDir, "研发部", "子项目A", "接口文档.md"), "b")
+	mustWriteFile(t, filepath.Join(rootDir, "产品部", "project_report_final.docx"), "c")
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	svc, err := New(st, Options{DefaultRoots: []string{rootDir}, SkipAutoScan: true})
+	if err != nil {
+		t.Fatalf("new filesearch: %v", err)
+	}
+	defer svc.Close()
+
+	if err := svc.RebuildIndex(); err != nil {
+		t.Fatalf("rebuild index: %v", err)
+	}
+
+	// 1. Path-qualified search with slash across dir + filename.
+	rPath := svc.Search(SearchQuery{Query: "子项目a/核心"})
+	if len(rPath.Items) != 1 || rPath.Items[0].Name != "核心架构_v1.pdf" {
+		t.Fatalf("path-qualified search failed: %+v", rPath.Items)
+	}
+
+	// 2. Non-contiguous fuzzy subsequence fallback ("prjrep" has no contiguous trigram in "project_report_final.docx").
+	rFuzzy := svc.Search(SearchQuery{Query: "prjrep"})
+	if len(rFuzzy.Items) != 1 || rFuzzy.Items[0].Name != "project_report_final.docx" {
+		t.Fatalf("fuzzy subsequence fallback failed: %+v", rFuzzy.Items)
+	}
+
+	// 3. Directory subtree deletion via ApplyEvents must cascade to children and persist across cold restart.
+	subDir := filepath.Join(rootDir, "研发部", "子项目A")
+	_ = os.RemoveAll(subDir)
+	root := svc.GetStats().Roots[0]
+	svc.ApplyEvents(root, []ChangeEvent{{Op: OpRemove, Path: subDir}})
+
+	if rGone := svc.Search(SearchQuery{Query: "核心架构"}); len(rGone.Items) != 0 {
+		t.Fatalf("expected subtree child removed in memory, got %+v", rGone.Items)
+	}
+	if rGone2 := svc.Search(SearchQuery{Query: "接口文档"}); len(rGone2.Items) != 0 {
+		t.Fatalf("expected second subtree child removed in memory, got %+v", rGone2.Items)
+	}
+
+	// Cold reload must replay WAL and keep subtree deleted while keeping 产品部 file intact.
+	svc2, err := New(st, Options{SkipAutoScan: true})
+	if err != nil {
+		t.Fatalf("cold reload: %v", err)
+	}
+	defer svc2.Close()
+	if rGone := svc2.Search(SearchQuery{Query: "核心架构"}); len(rGone.Items) != 0 {
+		t.Fatalf("expected subtree deletion persisted after WAL replay, got %+v", rGone.Items)
+	}
+	if rKeep := svc2.Search(SearchQuery{Query: "project_report_final"}); len(rKeep.Items) != 1 {
+		t.Fatalf("expected untouched file preserved after WAL replay, got %+v", rKeep.Items)
+	}
+
+	// 4. Concurrent searches while RebuildIndex and ApplyEvents mutate the index (validated under -race).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 40 {
+			_ = svc2.Search(SearchQuery{Query: ""})
+			_ = svc2.Search(SearchQuery{Query: "project"})
+			_ = svc2.Search(SearchQuery{Query: "prjrep"})
+		}
+	}()
+	for i := range 5 {
+		p := filepath.Join(rootDir, "产品部", fmt.Sprintf("并发文件_%d.md", i))
+		mustWriteFile(t, p, "hi")
+		svc2.ApplyEvents(root, []ChangeEvent{{Op: OpUpsert, Path: p}})
+	}
+	_ = svc2.RebuildIndex()
+	<-done
 }

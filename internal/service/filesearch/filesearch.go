@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,15 +38,15 @@ type Config struct {
 
 // FileItem is the DTO returned for each search hit.
 type FileItem struct {
-	Path      string `json:"path"`
-	Name      string `json:"name"`
-	Dir       string `json:"dir"`
-	Ext       string `json:"ext"`
-	IsDir     bool   `json:"isDir"`
-	Size      int64  `json:"size"`
-	ModTime   int64  `json:"modTime"`
-	RootID    string `json:"rootId"`
-	Score     int    `json:"score"`
+	Path    string `json:"path"`
+	Name    string `json:"name"`
+	Dir     string `json:"dir"`
+	Ext     string `json:"ext"`
+	IsDir   bool   `json:"isDir"`
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"modTime"`
+	RootID  string `json:"rootId"`
+	Score   int    `json:"score"`
 }
 
 // IndexStats describes the live index status.
@@ -78,18 +77,40 @@ type SearchResult struct {
 }
 
 type indexedEntry struct {
-	path      string
-	name      string
-	nameLower string
-	dir       string
-	dirLower  string
-	ext       string
-	isDir     bool
-	size      int64
-	modTime   int64
-	rootID    string
-	hasHan    bool
-	py        pinyin.IndexedText
+	path        string
+	name        string
+	nameLower   string
+	dir         string
+	dirLower    string
+	ext         string
+	isDir       bool
+	size        int64
+	modTime     int64
+	rootID      string
+	hasHan      bool
+	nameMask    uint32
+	allCharMask uint32
+	py          pinyin.IndexedText
+}
+
+type excludeSnapshot struct {
+	names map[string]struct{}
+	paths []string
+}
+
+func (ex *excludeSnapshot) match(name, fullPath string) bool {
+	if _, hit := ex.names[strings.ToLower(name)]; hit {
+		return true
+	}
+	if len(ex.paths) > 0 {
+		slashed := strings.ToLower(filepath.ToSlash(fullPath))
+		for _, sub := range ex.paths {
+			if strings.Contains(slashed, sub) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var defaultExcludes = []string{
@@ -118,22 +139,22 @@ var imageExts = map[string]struct{}{
 	"svg": {}, "bmp": {}, "heic": {}, "ico": {}, "tif": {}, "tiff": {},
 }
 
-// Service implements cross-platform Go file indexing, real-time watching, and sub-20ms search.
+// Service implements cross-platform Go file indexing, real-time watching, and sub-millisecond search.
 type Service struct {
 	store   *store.Store
 	watcher Watcher
 
 	mu            sync.RWMutex
 	cfg           Config
-	excludeSet    map[string]struct{}
-	excludePaths  []string
-	entries       []*indexedEntry
-	byPath        map[string]*indexedEntry
-	totalFiles    int
-	totalDirs     int
+	excludeSnap   *excludeSnapshot
+	idx           *memIndex
 	lastIndexedAt int64
 	lastScanMs    int64
 	indexing      atomic.Bool
+
+	walMu   sync.Mutex
+	walFile *os.File
+	walOps  int
 
 	watchMu    sync.Mutex
 	watchStops map[string]context.CancelFunc
@@ -148,23 +169,25 @@ type Options struct {
 	SkipAutoScan bool
 }
 
-// New initializes FileSearchService, restores cached index from SQLite, and optionally starts scanning/watching.
+// New initializes FileSearchService, restores cached index from binary snapshot (or SQLite fallback),
+// and optionally starts scanning/watching.
 func New(st *store.Store, opts Options) (*Service, error) {
 	s := &Service{
-		store:      st,
-		watcher:    opts.Watcher,
-		byPath:     make(map[string]*indexedEntry),
-		watchStops: make(map[string]context.CancelFunc),
+		store:       st,
+		watcher:     opts.Watcher,
+		idx:         newMemIndex(64),
+		excludeSnap: &excludeSnapshot{},
+		watchStops:  make(map[string]context.CancelFunc),
 	}
 	if err := s.loadConfig(opts.DefaultRoots); err != nil {
 		return nil, err
 	}
-	if err := s.loadCacheFromDB(); err != nil {
+	if err := s.loadCache(); err != nil {
 		return nil, err
 	}
 	if !opts.SkipAutoScan {
 		s.mu.RLock()
-		empty := len(s.entries) == 0 && len(s.cfg.Roots) > 0
+		empty := s.idx.liveCount == 0 && len(s.cfg.Roots) > 0
 		s.mu.RUnlock()
 		if empty {
 			go func() {
@@ -184,7 +207,7 @@ func (s *Service) SetOnOpenAction(fn func()) {
 	s.mu.Unlock()
 }
 
-// Close stops all active file watchers cleanly.
+// Close stops all active file watchers and closes the incremental WAL file cleanly.
 func (s *Service) Close() {
 	s.watchMu.Lock()
 	for id, stop := range s.watchStops {
@@ -192,6 +215,13 @@ func (s *Service) Close() {
 		delete(s.watchStops, id)
 	}
 	s.watchMu.Unlock()
+
+	s.walMu.Lock()
+	if s.walFile != nil {
+		_ = s.walFile.Close()
+		s.walFile = nil
+	}
+	s.walMu.Unlock()
 }
 
 // GetStats returns index totals, indexing status, and configured roots/exclusions.
@@ -199,9 +229,9 @@ func (s *Service) GetStats() IndexStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return IndexStats{
-		TotalEntries:  len(s.entries),
-		TotalFiles:    s.totalFiles,
-		TotalDirs:     s.totalDirs,
+		TotalEntries:  s.idx.liveCount,
+		TotalFiles:    s.idx.totalFiles,
+		TotalDirs:     s.idx.totalDirs,
 		Indexing:      s.indexing.Load(),
 		LastIndexedAt: s.lastIndexedAt,
 		LastScanMs:    s.lastScanMs,
@@ -243,24 +273,31 @@ func (s *Service) AddRoot(dirPath string) (IndexStats, error) {
 	return s.GetStats(), nil
 }
 
-// RemoveRoot removes an indexed directory from config, memory index, SQLite cache, and watcher.
+// RemoveRoot removes an indexed directory from config, memory index, snapshot cache, and watcher.
 func (s *Service) RemoveRoot(rootID string) (IndexStats, error) {
 	s.mu.Lock()
-	idx := slices.IndexFunc(s.cfg.Roots, func(r IndexRoot) bool { return r.ID == rootID })
-	if idx < 0 {
+	idxPos := slices.IndexFunc(s.cfg.Roots, func(r IndexRoot) bool { return r.ID == rootID })
+	if idxPos < 0 {
 		s.mu.Unlock()
 		return s.GetStats(), errors.New("未找到指定索引目录")
 	}
-	s.cfg.Roots = slices.Delete(s.cfg.Roots, idx, idx+1)
+	s.cfg.Roots = slices.Delete(s.cfg.Roots, idxPos, idxPos+1)
 	if err := s.saveConfigLocked(); err != nil {
 		s.mu.Unlock()
 		return s.GetStats(), err
 	}
-	s.removeRootEntriesLocked(rootID)
+	kept := make([]*indexedEntry, 0, s.idx.liveCount)
+	for _, e := range s.idx.slots {
+		if e != nil && e.rootID != rootID {
+			kept = append(kept, e)
+		}
+	}
+	newIdx := buildMemIndex(kept)
+	s.idx = newIdx
 	s.mu.Unlock()
 
 	s.stopWatcherForRoot(rootID)
-	_, _ = s.store.DB().Exec(`DELETE FROM file_index WHERE root_id = ?`, rootID)
+	_ = s.writeIndexSnapshot(newIdx)
 	return s.GetStats(), nil
 }
 
@@ -288,7 +325,7 @@ func (s *Service) UpdateExcludes(excludes []string) (IndexStats, error) {
 	return s.GetStats(), nil
 }
 
-// RebuildIndex rescans all configured roots concurrently and refreshes the SQLite cache
+// RebuildIndex rescans all configured roots concurrently and persists a compact binary snapshot
 // without clobbering roots concurrently added or removed while a scan is in flight.
 func (s *Service) RebuildIndex() error {
 	if !s.indexing.CompareAndSwap(false, true) {
@@ -299,12 +336,13 @@ func (s *Service) RebuildIndex() error {
 	start := time.Now()
 	s.mu.RLock()
 	roots := slices.Clone(s.cfg.Roots)
+	exSnap := s.excludeSnap
 	s.mu.RUnlock()
 
 	perRoot := make(map[string][]*indexedEntry, len(roots))
 	scannedRoots := make(map[string]bool, len(roots))
 	for _, root := range roots {
-		perRoot[root.ID] = s.walkRoot(root)
+		perRoot[root.ID] = s.walkRoot(root, exSnap)
 		scannedRoots[root.ID] = true
 	}
 
@@ -317,62 +355,36 @@ func (s *Service) RebuildIndex() error {
 		activeRoots[r.ID] = true
 	}
 
-	allByPath := make(map[string]*indexedEntry, len(s.entries)+1024)
-	allEntries := make([]*indexedEntry, 0, len(s.entries)+1024)
-	totalFiles := 0
-	totalDirs := 0
-
-	appendEntry := func(e *indexedEntry) {
-		if _, exists := allByPath[e.path]; exists {
-			return
-		}
-		allByPath[e.path] = e
-		allEntries = append(allEntries, e)
-		if e.isDir {
-			totalDirs++
-		} else {
-			totalFiles++
-		}
-	}
-
+	merged := make([]*indexedEntry, 0, s.idx.liveCount+1024)
 	// Preserve entries belonging to roots concurrently added while this rebuild was walking.
-	for _, e := range s.entries {
-		if activeRoots[e.rootID] && !scannedRoots[e.rootID] {
-			appendEntry(e)
+	for _, e := range s.idx.slots {
+		if e != nil && activeRoots[e.rootID] && !scannedRoots[e.rootID] {
+			merged = append(merged, e)
 		}
 	}
 	// Apply freshly scanned entries for roots that remain active.
-	activeScanned := make([]string, 0, len(roots))
 	for _, root := range roots {
 		if !activeRoots[root.ID] {
 			continue
 		}
-		activeScanned = append(activeScanned, root.ID)
-		for _, e := range perRoot[root.ID] {
-			appendEntry(e)
-		}
+		merged = append(merged, perRoot[root.ID]...)
 	}
 
-	s.entries = allEntries
-	s.byPath = allByPath
-	s.totalFiles = totalFiles
-	s.totalDirs = totalDirs
+	newIdx := buildMemIndex(merged)
+	s.idx = newIdx
 	s.lastIndexedAt = now
 	s.lastScanMs = elapsedMs
 	s.mu.Unlock()
 
-	// Persist each scanned active root individually so concurrently added roots in SQLite stay intact.
-	for _, rid := range activeScanned {
-		if err := s.replaceRootInDB(rid, perRoot[rid]); err != nil {
-			return err
-		}
+	if err := s.writeIndexSnapshot(newIdx); err != nil {
+		return err
 	}
 
 	s.startAllWatchers()
 	return nil
 }
 
-// Search performs Everything-style instant search across the in-memory index.
+// Search performs Everything-style instant search across the inverted in-memory index.
 func (s *Service) Search(req SearchQuery) SearchResult {
 	start := time.Now()
 	limit := req.Limit
@@ -383,11 +395,12 @@ func (s *Service) Search(req SearchQuery) SearchResult {
 	parsed := parseQuery(req.Query, req.Kind)
 
 	s.mu.RLock()
-	entries := s.entries
+	idx := s.idx
+	items, totalMatched := idx.search(parsed, limit)
 	stats := IndexStats{
-		TotalEntries:  len(s.entries),
-		TotalFiles:    s.totalFiles,
-		TotalDirs:     s.totalDirs,
+		TotalEntries:  idx.liveCount,
+		TotalFiles:    idx.totalFiles,
+		TotalDirs:     idx.totalDirs,
 		Indexing:      s.indexing.Load(),
 		LastIndexedAt: s.lastIndexedAt,
 		LastScanMs:    s.lastScanMs,
@@ -395,85 +408,6 @@ func (s *Service) Search(req SearchQuery) SearchResult {
 		Excludes:      slices.Clone(s.cfg.Excludes),
 	}
 	s.mu.RUnlock()
-
-	type scored struct {
-		entry *indexedEntry
-		score int
-	}
-
-	matches := make([]scored, 0, min(limit*2, 256))
-	totalMatched := 0
-
-	for _, e := range entries {
-		if parsed.onlyDir && !e.isDir {
-			continue
-		}
-		if parsed.onlyFile && e.isDir {
-			continue
-		}
-		if parsed.onlyDoc {
-			if e.isDir {
-				continue
-			}
-			if _, ok := docExts[e.ext]; !ok {
-				continue
-			}
-		}
-		if parsed.onlyImage {
-			if e.isDir {
-				continue
-			}
-			if _, ok := imageExts[e.ext]; !ok {
-				continue
-			}
-		}
-		if parsed.extFilter != "" && e.ext != parsed.extFilter {
-			continue
-		}
-
-		score := scoreEntry(e, parsed.terms)
-		if score == 0 {
-			continue
-		}
-		totalMatched++
-		matches = append(matches, scored{entry: e, score: score})
-	}
-
-	slices.SortFunc(matches, func(a, b scored) int {
-		if a.score != b.score {
-			if a.score > b.score {
-				return -1
-			}
-			return 1
-		}
-		if a.entry.modTime != b.entry.modTime {
-			if a.entry.modTime > b.entry.modTime {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.entry.nameLower, b.entry.nameLower)
-	})
-
-	if len(matches) > limit {
-		matches = matches[:limit]
-	}
-
-	items := make([]FileItem, 0, len(matches))
-	for _, m := range matches {
-		e := m.entry
-		items = append(items, FileItem{
-			Path:    e.path,
-			Name:    e.name,
-			Dir:     e.dir,
-			Ext:     e.ext,
-			IsDir:   e.isDir,
-			Size:    e.size,
-			ModTime: e.modTime,
-			RootID:  e.rootID,
-			Score:   m.score,
-		})
-	}
 
 	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 	return SearchResult{
@@ -524,13 +458,21 @@ func (s *Service) RevealFile(targetPath string) error {
 	}
 }
 
+type parsedTerm struct {
+	raw      string
+	normPath string
+	isPath   bool
+	mask     uint32
+}
+
 type parsedQuery struct {
-	terms     []string
-	extFilter string
-	onlyDir   bool
-	onlyFile  bool
-	onlyDoc   bool
-	onlyImage bool
+	terms        []parsedTerm
+	combinedMask uint32
+	extFilter    string
+	onlyDir      bool
+	onlyFile     bool
+	onlyDoc      bool
+	onlyImage    bool
 }
 
 func parseQuery(raw string, kind string) parsedQuery {
@@ -557,99 +499,57 @@ func parseQuery(raw string, kind string) parsedQuery {
 		case strings.HasPrefix(tok, ".") && len(tok) >= 2 && len(tok) <= 8 && !strings.ContainsAny(tok[1:], "/\\."):
 			pq.extFilter = tok[1:]
 		default:
-			pq.terms = append(pq.terms, tok)
+			isPath := strings.ContainsAny(tok, `/\`)
+			normPath := ""
+			if isPath {
+				normPath = strings.ReplaceAll(tok, `\`, "/")
+			}
+			mask := pinyin.CharMask(tok)
+			pq.terms = append(pq.terms, parsedTerm{
+				raw:      tok,
+				normPath: normPath,
+				isPath:   isPath,
+				mask:     mask,
+			})
+			pq.combinedMask |= mask
 		}
 	}
 	return pq
 }
 
-func scoreEntry(e *indexedEntry, terms []string) int {
-	if len(terms) == 0 {
-		return 1
-	}
-	total := 0
-	for _, term := range terms {
-		s := scoreSingleTerm(e, term)
-		if s == 0 {
-			return 0
-		}
-		total += s
-	}
-	return total / len(terms)
-}
-
-func scoreSingleTerm(e *indexedEntry, term string) int {
-	// Path-qualified query (contains / or \) matches against full path.
-	if strings.ContainsAny(term, `/\`) {
-		normTerm := strings.ReplaceAll(term, `\`, "/")
-		fullLower := filepath.ToSlash(e.dirLower) + "/" + e.nameLower
-		if idx := strings.Index(fullLower, normTerm); idx >= 0 {
-			return 650 - min(idx, 120)
-		}
-		return 0
-	}
-
-	if e.nameLower == term {
-		return 1000
-	}
-	if strings.HasPrefix(e.nameLower, term) {
-		return 900 - min(len(e.nameLower)-len(term), 80)
-	}
-	if idx := strings.Index(e.nameLower, term); idx >= 0 {
-		return 740 - min(idx*3, 120)
-	}
-	if e.hasHan {
-		if ps := pinyin.MatchScore(e.py, term); ps > 0 {
-			return ps
-		}
-	}
-	if idx := strings.Index(e.dirLower, term); idx >= 0 {
-		return 420 - min(idx, 100)
-	}
-	// Fuzzy subsequence fallback for longer ASCII tokens.
-	if len(term) >= 2 {
-		if fs := pinyin.MatchScore(pinyin.IndexedText{Lower: e.nameLower}, term); fs > 0 {
-			return fs
-		}
-	}
-	return 0
-}
-
 func (s *Service) scanAndSaveRoot(root IndexRoot) error {
 	start := time.Now()
-	entries := s.walkRoot(root)
+	s.mu.RLock()
+	exSnap := s.excludeSnap
+	s.mu.RUnlock()
 
-	if err := s.replaceRootInDB(root.ID, entries); err != nil {
-		return err
-	}
+	entries := s.walkRoot(root, exSnap)
 
 	s.mu.Lock()
-	s.removeRootEntriesLocked(root.ID)
-	for _, e := range entries {
-		if _, exists := s.byPath[e.path]; exists {
-			continue
-		}
-		s.byPath[e.path] = e
-		s.entries = append(s.entries, e)
-		if e.isDir {
-			s.totalDirs++
-		} else {
-			s.totalFiles++
+	merged := make([]*indexedEntry, 0, s.idx.liveCount+len(entries))
+	for _, e := range s.idx.slots {
+		if e != nil && e.rootID != root.ID {
+			merged = append(merged, e)
 		}
 	}
+	merged = append(merged, entries...)
+	newIdx := buildMemIndex(merged)
+	s.idx = newIdx
 	s.lastIndexedAt = time.Now().Unix()
 	s.lastScanMs = time.Since(start).Milliseconds()
 	s.mu.Unlock()
-	return nil
+
+	return s.writeIndexSnapshot(newIdx)
 }
 
-func (s *Service) walkRoot(root IndexRoot) []*indexedEntry {
+// walkRoot uses an immutable lock-free exclude snapshot and dynamic parallel directory traversal
+// across bounded workers so deeply nested single subtrees still saturate all CPU/NVMe queues.
+func (s *Service) walkRoot(root IndexRoot, exSnap *excludeSnapshot) []*indexedEntry {
 	info, err := os.Stat(root.Path)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
 
-	// Fan out top-level subdirectories across bounded worker goroutines for fast parallel scanning.
 	topEntries, err := os.ReadDir(root.Path)
 	if err != nil {
 		return nil
@@ -657,12 +557,12 @@ func (s *Service) walkRoot(root IndexRoot) []*indexedEntry {
 
 	var resultMu sync.Mutex
 	results := make([]*indexedEntry, 0, 1024)
-	subDirs := make([]string, 0, len(topEntries))
+	initialDirs := make([]string, 0, len(topEntries))
 
 	for _, d := range topEntries {
 		name := d.Name()
 		fullPath := filepath.Join(root.Path, name)
-		if s.isExcluded(name, fullPath) {
+		if exSnap.match(name, fullPath) {
 			continue
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -672,23 +572,21 @@ func (s *Service) walkRoot(root IndexRoot) []*indexedEntry {
 		if err != nil {
 			continue
 		}
-		entry := buildEntry(fullPath, name, root.Path, d.IsDir(), fi.Size(), fi.ModTime().Unix(), root.ID)
-		results = append(results, entry)
+		results = append(results, buildEntry(fullPath, name, root.Path, d.IsDir(), fi.Size(), fi.ModTime().Unix(), root.ID))
 		if d.IsDir() {
-			subDirs = append(subDirs, fullPath)
+			initialDirs = append(initialDirs, fullPath)
 		}
 	}
 
-	if len(subDirs) == 0 {
+	if len(initialDirs) == 0 {
 		return results
 	}
 
-	workers := min(max(runtime.NumCPU(), 2), len(subDirs), 8)
-	jobs := make(chan string, len(subDirs))
-	for _, sd := range subDirs {
-		jobs <- sd
-	}
-	close(jobs)
+	workers := min(max(runtime.NumCPU()*2, 4), 16)
+	var queueMu sync.Mutex
+	queue := initialDirs
+	active := 0
+	cond := sync.NewCond(&queueMu)
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -696,35 +594,57 @@ func (s *Service) walkRoot(root IndexRoot) []*indexedEntry {
 		go func() {
 			defer wg.Done()
 			local := make([]*indexedEntry, 0, 256)
-			for sub := range jobs {
-				_ = filepath.WalkDir(sub, func(p string, d fs.DirEntry, walkErr error) error {
-					if walkErr != nil {
-						return nil
-					}
-					if p == sub {
-						return nil
-					}
-					name := d.Name()
-					if s.isExcluded(name, p) {
-						if d.IsDir() {
-							return filepath.SkipDir
+			for {
+				queueMu.Lock()
+				for len(queue) == 0 && active > 0 {
+					cond.Wait()
+				}
+				if len(queue) == 0 {
+					queueMu.Unlock()
+					break
+				}
+				// Pop from tail (LIFO keeps directory cache hot).
+				dir := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				active++
+				queueMu.Unlock()
+
+				dirEntries, readErr := os.ReadDir(dir)
+				var discoveredDirs []string
+				if readErr == nil {
+					for _, d := range dirEntries {
+						name := d.Name()
+						p := filepath.Join(dir, name)
+						if exSnap.match(name, p) {
+							continue
 						}
-						return nil
-					}
-					if d.Type()&os.ModeSymlink != 0 {
-						if d.IsDir() {
-							return filepath.SkipDir
+						if d.Type()&os.ModeSymlink != 0 {
+							continue
 						}
-						return nil
+						fi, err := d.Info()
+						if err != nil {
+							continue
+						}
+						isDir := d.IsDir()
+						local = append(local, buildEntry(p, name, dir, isDir, fi.Size(), fi.ModTime().Unix(), root.ID))
+						if isDir {
+							discoveredDirs = append(discoveredDirs, p)
+						}
 					}
-					fi, err := d.Info()
-					if err != nil {
-						return nil
-					}
-					local = append(local, buildEntry(p, name, filepath.Dir(p), d.IsDir(), fi.Size(), fi.ModTime().Unix(), root.ID))
-					return nil
-				})
+				}
+
+				queueMu.Lock()
+				if len(discoveredDirs) > 0 {
+					queue = append(queue, discoveredDirs...)
+					cond.Broadcast()
+				}
+				active--
+				if active == 0 && len(queue) == 0 {
+					cond.Broadcast()
+				}
+				queueMu.Unlock()
 			}
+
 			if len(local) > 0 {
 				resultMu.Lock()
 				results = append(results, local...)
@@ -747,7 +667,7 @@ func buildEntry(fullPath, name, dir string, isDir bool, size, modTime int64, roo
 	if hasHan {
 		py = pinyin.Build(name)
 	}
-	return &indexedEntry{
+	e := &indexedEntry{
 		path:      fullPath,
 		name:      name,
 		nameLower: nameLower,
@@ -761,12 +681,19 @@ func buildEntry(fullPath, name, dir string, isDir bool, size, modTime int64, roo
 		hasHan:    hasHan,
 		py:        py,
 	}
+	computeEntryMasks(e)
+	return e
 }
 
 func containsHan(s string) bool {
-	for _, r := range s {
-		if unicode.Is(unicode.Han, r) {
-			return true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			for _, r := range s[i:] {
+				if (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && unicode.Is(unicode.Han, r)) {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	return false
@@ -774,57 +701,26 @@ func containsHan(s string) bool {
 
 func (s *Service) isExcluded(name, fullPath string) bool {
 	s.mu.RLock()
-	_, hitName := s.excludeSet[strings.ToLower(name)]
-	subPaths := s.excludePaths
+	ex := s.excludeSnap
 	s.mu.RUnlock()
-	if hitName {
-		return true
-	}
-	if len(subPaths) > 0 {
-		slashed := strings.ToLower(filepath.ToSlash(fullPath))
-		for _, sub := range subPaths {
-			if strings.Contains(slashed, sub) {
-				return true
-			}
-		}
-	}
-	return false
+	return ex.match(name, fullPath)
 }
 
 func (s *Service) rebuildExcludeMatchersLocked() {
-	s.excludeSet = make(map[string]struct{}, len(s.cfg.Excludes))
-	s.excludePaths = s.excludePaths[:0]
+	names := make(map[string]struct{}, len(s.cfg.Excludes))
+	paths := make([]string, 0, 4)
 	for _, ex := range s.cfg.Excludes {
 		norm := strings.ToLower(filepath.ToSlash(strings.TrimSpace(ex)))
 		if norm == "" {
 			continue
 		}
 		if strings.Contains(norm, "/") {
-			s.excludePaths = append(s.excludePaths, "/"+strings.Trim(norm, "/"))
+			paths = append(paths, "/"+strings.Trim(norm, "/"))
 		} else {
-			s.excludeSet[norm] = struct{}{}
+			names[norm] = struct{}{}
 		}
 	}
-}
-
-func (s *Service) removeRootEntriesLocked(rootID string) {
-	kept := s.entries[:0]
-	files, dirs := 0, 0
-	for _, e := range s.entries {
-		if e.rootID == rootID {
-			delete(s.byPath, e.path)
-			continue
-		}
-		kept = append(kept, e)
-		if e.isDir {
-			dirs++
-		} else {
-			files++
-		}
-	}
-	s.entries = kept
-	s.totalFiles = files
-	s.totalDirs = dirs
+	s.excludeSnap = &excludeSnapshot{names: names, paths: paths}
 }
 
 func (s *Service) upsertPath(fullPath, rootID string) {
@@ -842,78 +738,62 @@ func (s *Service) upsertPath(fullPath, rootID string) {
 	}
 	entry := buildEntry(fullPath, name, filepath.Dir(fullPath), info.IsDir(), info.Size(), info.ModTime().Unix(), rootID)
 
+	var compacted *memIndex
 	s.mu.Lock()
-	if prev, ok := s.byPath[fullPath]; ok {
-		if prev.isDir != entry.isDir {
-			if prev.isDir {
-				s.totalDirs--
-				s.totalFiles++
-			} else {
-				s.totalFiles--
-				s.totalDirs++
-			}
-		}
-		*prev = *entry
-	} else {
-		s.byPath[fullPath] = entry
-		s.entries = append(s.entries, entry)
-		if entry.isDir {
-			s.totalDirs++
-		} else {
-			s.totalFiles++
-		}
+	s.idx.upsert(entry)
+	if s.idx.shouldCompact() {
+		compacted = buildMemIndex(s.idx.allLiveEntries())
+		s.idx = compacted
 	}
 	s.mu.Unlock()
 
-	_, _ = s.store.DB().Exec(`
-INSERT INTO file_index(path, name, name_lower, pinyin_full, pinyin_abbr, ext, dir, is_dir, size, mod_time, root_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(path) DO UPDATE SET
-  name=excluded.name, name_lower=excluded.name_lower,
-  pinyin_full=excluded.pinyin_full, pinyin_abbr=excluded.pinyin_abbr,
-  ext=excluded.ext, dir=excluded.dir, is_dir=excluded.is_dir,
-  size=excluded.size, mod_time=excluded.mod_time, root_id=excluded.root_id`,
-		entry.path, entry.name, entry.nameLower, entry.py.PinyinFull, entry.py.PinyinAbbr,
-		entry.ext, entry.dir, boolToInt(entry.isDir), entry.size, entry.modTime, entry.rootID)
+	if compacted != nil {
+		_ = s.writeIndexSnapshot(compacted)
+		return
+	}
+	s.appendWALUpsert(entry)
+	s.maybeCompactWAL()
 }
 
 func (s *Service) deletePath(fullPath string) {
-	prefix := fullPath + string(filepath.Separator)
+	var compacted *memIndex
 	s.mu.Lock()
-	if _, ok := s.byPath[fullPath]; !ok {
-		// Still check if a deleted directory had indexed children.
-		hasChild := false
-		for p := range s.byPath {
-			if strings.HasPrefix(p, prefix) {
-				hasChild = true
-				break
-			}
-		}
-		if !hasChild {
-			s.mu.Unlock()
-			return
-		}
+	removed, _ := s.idx.deletePath(fullPath)
+	if removed && s.idx.shouldCompact() {
+		compacted = buildMemIndex(s.idx.allLiveEntries())
+		s.idx = compacted
 	}
-	kept := s.entries[:0]
-	files, dirs := 0, 0
-	for _, e := range s.entries {
-		if e.path == fullPath || strings.HasPrefix(e.path, prefix) {
-			delete(s.byPath, e.path)
-			continue
-		}
-		kept = append(kept, e)
-		if e.isDir {
-			dirs++
-		} else {
-			files++
-		}
-	}
-	s.entries = kept
-	s.totalFiles = files
-	s.totalDirs = dirs
 	s.mu.Unlock()
 
-	_, _ = s.store.DB().Exec(`DELETE FROM file_index WHERE path = ? OR path LIKE ?`, fullPath, prefix+"%")
+	if !removed {
+		return
+	}
+	if compacted != nil {
+		_ = s.writeIndexSnapshot(compacted)
+		return
+	}
+	s.appendWALDelete(fullPath)
+	s.maybeCompactWAL()
+}
+
+func (s *Service) maybeCompactWAL() {
+	s.walMu.Lock()
+	need := s.walOps >= 10000
+	s.walMu.Unlock()
+	if !need {
+		return
+	}
+	s.mu.RLock()
+	live := s.idx.allLiveEntries()
+	s.mu.RUnlock()
+	_ = s.writeIndexSnapshot(buildMemIndex(live))
+}
+
+func (s *Service) replaceAllEntries(entries []*indexedEntry) {
+	newIdx := buildMemIndex(entries)
+	s.mu.Lock()
+	s.idx = newIdx
+	s.mu.Unlock()
 }
 
 func (s *Service) loadConfig(overrideDefaults []string) error {
@@ -955,7 +835,18 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.upd
 	return err
 }
 
-func (s *Service) loadCacheFromDB() error {
+// loadCache tries the ultra-fast binary snapshot first, falling back seamlessly to legacy SQLite file_index.
+func (s *Service) loadCache() error {
+	if idx, ok, err := s.loadSnapshotFile(); err == nil && ok {
+		s.mu.Lock()
+		s.idx = idx
+		s.mu.Unlock()
+		return nil
+	}
+	return s.loadLegacyCacheFromDB()
+}
+
+func (s *Service) loadLegacyCacheFromDB() error {
 	rows, err := s.store.DB().Query(`
 SELECT path, name, name_lower, pinyin_full, pinyin_abbr, ext, dir, is_dir, size, mod_time, root_id
 FROM file_index`)
@@ -965,8 +856,6 @@ FROM file_index`)
 	defer rows.Close()
 
 	entries := make([]*indexedEntry, 0, 1024)
-	byPath := make(map[string]*indexedEntry, 1024)
-	files, dirs := 0, 0
 	for rows.Next() {
 		var e indexedEntry
 		var isDirInt int
@@ -978,64 +867,25 @@ FROM file_index`)
 		e.dirLower = strings.ToLower(e.dir)
 		e.hasHan = containsHan(e.name)
 		if e.hasHan {
-			// Rebuild bounded polyphone variants cleanly for Han filenames on load.
 			e.py = pinyin.Build(e.name)
 		}
+		computeEntryMasks(&e)
 		ptr := &e
 		entries = append(entries, ptr)
-		byPath[e.path] = ptr
-		if e.isDir {
-			dirs++
-		} else {
-			files++
-		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	if len(entries) == 0 {
+		return nil
+	}
 
+	idx := buildMemIndex(entries)
 	s.mu.Lock()
-	s.entries = entries
-	s.byPath = byPath
-	s.totalFiles = files
-	s.totalDirs = dirs
+	s.idx = idx
 	s.mu.Unlock()
-	return nil
-}
-
-func (s *Service) replaceRootInDB(rootID string, entries []*indexedEntry) error {
-	tx, err := s.store.DB().Begin()
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM file_index WHERE root_id = ?`, rootID); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	if err := insertBatch(tx, entries); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
-}
-
-func insertBatch(tx *sql.Tx, entries []*indexedEntry) error {
-	stmt, err := tx.Prepare(`
-INSERT OR REPLACE INTO file_index(path, name, name_lower, pinyin_full, pinyin_abbr, ext, dir, is_dir, size, mod_time, root_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for _, e := range entries {
-		if _, err := stmt.Exec(
-			e.path, e.name, e.nameLower, e.py.PinyinFull, e.py.PinyinAbbr,
-			e.ext, e.dir, boolToInt(e.isDir), e.size, e.modTime, e.rootID,
-		); err != nil {
-			return err
-		}
-	}
+	// Upgrade legacy SQLite cache into fast binary snapshot automatically.
+	_ = s.writeIndexSnapshot(idx)
 	return nil
 }
 

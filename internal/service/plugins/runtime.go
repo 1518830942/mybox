@@ -203,15 +203,7 @@ func (s *Service) installSDK(pvm *pluginVM) {
 	})
 
 	_ = sdk.Set("render", func(call goja.FunctionCall) goja.Value {
-		exported := call.Argument(0).Export()
-		raw, err := json.Marshal(exported)
-		if err != nil {
-			throwErr(err)
-		}
-		var view PluginView
-		if err := json.Unmarshal(raw, &view); err != nil {
-			throwErr(err)
-		}
+		view := decodePluginView(vm, call.Argument(0))
 		s.mu.Lock()
 		s.views[pid] = view
 		cb := s.onViewChange
@@ -391,3 +383,173 @@ func (s *Service) installSDK(pvm *pluginVM) {
 
 // Helper for Go callers validating non-empty text.
 var errEmptyPluginScript = errors.New("empty plugin script")
+
+// decodePluginView translates a Goja JS object straight into PluginView without intermediate JSON round-trips.
+func decodePluginView(vm *goja.Runtime, v goja.Value) PluginView {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return PluginView{}
+	}
+	obj := v.ToObject(vm)
+	if obj == nil {
+		return PluginView{}
+	}
+
+	view := PluginView{
+		Title:      gojaStr(obj, "title"),
+		Status:     gojaStr(obj, "status"),
+		EmptyTitle: gojaStr(obj, "emptyTitle"),
+		EmptySub:   gojaStr(obj, "emptySub"),
+		Actions:    decodePluginActions(vm, obj.Get("actions")),
+	}
+
+	if sv := obj.Get("search"); sv != nil && !goja.IsUndefined(sv) && !goja.IsNull(sv) {
+		if so := sv.ToObject(vm); so != nil {
+			view.Search = &PluginSearchBar{
+				Placeholder: gojaStr(so, "placeholder"),
+				Value:       gojaStr(so, "value"),
+				ButtonLabel: gojaStr(so, "buttonLabel"),
+				Chips:       decodeStringSlice(vm, so.Get("chips")),
+			}
+		}
+	}
+	if bv := obj.Get("banner"); bv != nil && !goja.IsUndefined(bv) && !goja.IsNull(bv) {
+		if bo := bv.ToObject(vm); bo != nil {
+			view.Banner = &PluginBanner{
+				Text:        gojaStr(bo, "text"),
+				ActionID:    gojaStr(bo, "actionId"),
+				ActionLabel: gojaStr(bo, "actionLabel"),
+			}
+		}
+	}
+	if ev := obj.Get("editor"); ev != nil && !goja.IsUndefined(ev) && !goja.IsNull(ev) {
+		if eo := ev.ToObject(vm); eo != nil {
+			view.Editor = &PluginEditor{
+				Value:       gojaStr(eo, "value"),
+				Placeholder: gojaStr(eo, "placeholder"),
+			}
+		}
+	}
+	if iv := obj.Get("items"); iv != nil && !goja.IsUndefined(iv) && !goja.IsNull(iv) {
+		if io := iv.ToObject(vm); io != nil {
+			n := int(gojaLen(io))
+			if n > 0 {
+				items := make([]PluginListItem, 0, n)
+				for i := 0; i < n; i++ {
+					el := io.Get(gojaIdx(i))
+					if el == nil || goja.IsUndefined(el) || goja.IsNull(el) {
+						continue
+					}
+					eo := el.ToObject(vm)
+					if eo == nil {
+						continue
+					}
+					items = append(items, PluginListItem{
+						ID:       gojaStr(eo, "id"),
+						Title:    gojaStr(eo, "title"),
+						Subtitle: gojaStr(eo, "subtitle"),
+						Badge:    gojaStr(eo, "badge"),
+						CoverURL: gojaStr(eo, "coverUrl"),
+						Actions:  decodePluginActions(vm, eo.Get("actions")),
+					})
+				}
+				view.Items = items
+			}
+		}
+	}
+	return view
+}
+
+func decodePluginActions(vm *goja.Runtime, v goja.Value) []PluginAction {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil
+	}
+	arr := v.ToObject(vm)
+	if arr == nil {
+		return nil
+	}
+	n := int(gojaLen(arr))
+	if n <= 0 {
+		return nil
+	}
+	out := make([]PluginAction, 0, n)
+	for i := 0; i < n; i++ {
+		el := arr.Get(gojaIdx(i))
+		if el == nil || goja.IsUndefined(el) || goja.IsNull(el) {
+			continue
+		}
+		ao := el.ToObject(vm)
+		if ao == nil {
+			continue
+		}
+		out = append(out, PluginAction{
+			ID:      gojaStr(ao, "id"),
+			Label:   gojaStr(ao, "label"),
+			Primary: gojaBool(ao, "primary"),
+		})
+	}
+	return out
+}
+
+func decodeStringSlice(vm *goja.Runtime, v goja.Value) []string {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return nil
+	}
+	arr := v.ToObject(vm)
+	if arr == nil {
+		return nil
+	}
+	n := int(gojaLen(arr))
+	if n <= 0 {
+		return nil
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		el := arr.Get(gojaIdx(i))
+		if el == nil || goja.IsUndefined(el) || goja.IsNull(el) {
+			continue
+		}
+		out = append(out, el.String())
+	}
+	return out
+}
+
+func gojaStr(o *goja.Object, key string) string {
+	v := o.Get(key)
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return ""
+	}
+	return v.String()
+}
+
+func gojaBool(o *goja.Object, key string) bool {
+	v := o.Get(key)
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return false
+	}
+	return v.ToBoolean()
+}
+
+func gojaLen(o *goja.Object) int64 {
+	v := o.Get("length")
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return 0
+	}
+	return v.ToInteger()
+}
+
+var smallIdxStrings = [...]string{
+	"0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+	"10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+	"20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+	"30", "31", "32", "33", "34", "35", "36", "37", "38", "39",
+	"40", "41", "42", "43", "44", "45", "46", "47", "48", "49",
+	"50", "51", "52", "53", "54", "55", "56", "57", "58", "59",
+	"60", "61", "62", "63",
+}
+
+func gojaIdx(i int) string {
+	if i >= 0 && i < len(smallIdxStrings) {
+		return smallIdxStrings[i]
+	}
+	return fmt.Sprintf("%d", i)
+}

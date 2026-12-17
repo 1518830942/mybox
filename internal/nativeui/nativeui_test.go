@@ -207,6 +207,17 @@ func TestNativeUIEndToEndAndSnapshots(t *testing.T) {
 	if untracked := tt.Untracked(); len(untracked) > 0 {
 		t.Fatalf("unexpected untracked signal reads: %v", untracked)
 	}
+	// Verify arrow-key navigation updates selection cleanly with zero untracked reads
+	app.moveSelection(1)
+	tt.Frame()
+	if app.selectedIdx.Peek() != 1 {
+		t.Fatalf("expected selectedIdx=1 after moveSelection(1), got %d", app.selectedIdx.Peek())
+	}
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads after arrow key nav: %v", untracked)
+	}
+	app.moveSelection(-1)
+	tt.Frame()
 	saveShot(t, shotDir, "01_apps_light.png", tt.Image())
 
 	// Dark theme snapshot for Apps
@@ -223,6 +234,12 @@ func TestNativeUIEndToEndAndSnapshots(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Q4季度复盘报告.pdf") {
 		t.Fatalf("expected indexed file in File Search tab, texts=%v", tt.Texts())
+	}
+	// Verify arrow-key selection in File Search tab (fine-grained DynamicOn rows)
+	app.moveSelection(1)
+	tt.Frame()
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads in Files tab: %v", untracked)
 	}
 	saveShot(t, shotDir, "03_files_light.png", tt.Image())
 
@@ -336,6 +353,9 @@ func TestNativeUIEndToEndAndSnapshots(t *testing.T) {
 	tt.SetDark(true)
 	tt.Frame()
 	saveShot(t, shotDir, "14_narrow_vault_dark.png", tt.Image())
+	app.switchTab("files")
+	tt.Frame()
+	saveShot(t, shotDir, "18_narrow_files_dark.png", tt.Image())
 
 	// 9. Native Bilibili Mini Music Floating Window (360x148 collapsed & 360x332 expanded)
 	resizedH := musicCollapsedH

@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+type cachedIcon struct {
+	data []byte
+	url  string
+}
+
 // Server is the loopback-only (127.0.0.1:0) media & asset HTTP server protected
 // by a per-launch cryptographic random token.
 type Server struct {
@@ -21,7 +26,7 @@ type Server struct {
 	mux     *http.ServeMux
 	baseURL string
 	token   string
-	icons   map[string][]byte
+	icons   map[string]cachedIcon
 }
 
 // Start launches the loopback server on a random free port.
@@ -43,7 +48,7 @@ func Start() (*Server, error) {
 		mux:     mux,
 		baseURL: "http://" + ln.Addr().String(),
 		token:   token,
-		icons:   make(map[string][]byte),
+		icons:   make(map[string]cachedIcon),
 	}
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -69,23 +74,32 @@ func (s *Server) BaseURL() string { return s.baseURL }
 // Token returns the per-launch access token.
 func (s *Server) Token() string { return s.token }
 
-// RegisterIcon stores PNG bytes under key and returns its tokenized URL.
+// RegisterIcon stores PNG bytes under key and returns its pre-formatted tokenized URL.
 func (s *Server) RegisterIcon(key string, pngBytes []byte) string {
+	url := fmt.Sprintf("%s/icons/%s.png?token=%s", s.baseURL, key, s.token)
 	s.mu.Lock()
-	s.icons[key] = pngBytes
+	s.icons[key] = cachedIcon{data: pngBytes, url: url}
 	s.mu.Unlock()
-	return fmt.Sprintf("%s/icons/%s.png?token=%s", s.baseURL, key, s.token)
+	return url
 }
 
-// IconURL returns the tokenized URL if key is already cached, or empty string.
+// IconURL returns the cached tokenized URL if key is already stored (zero allocations).
 func (s *Server) IconURL(key string) string {
 	s.mu.RLock()
-	_, ok := s.icons[key]
+	ic, ok := s.icons[key]
 	s.mu.RUnlock()
 	if !ok {
 		return ""
 	}
-	return fmt.Sprintf("%s/icons/%s.png?token=%s", s.baseURL, key, s.token)
+	return ic.url
+}
+
+// IconBytes returns the raw PNG bytes for an icon key directly from memory (zero HTTP overhead).
+func (s *Server) IconBytes(key string) ([]byte, bool) {
+	s.mu.RLock()
+	ic, ok := s.icons[key]
+	s.mu.RUnlock()
+	return ic.data, ok
 }
 
 // HandleTokenized registers an additional token-protected route for later phases
@@ -139,7 +153,7 @@ func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 		key = key[:len(key)-4]
 	}
 	s.mu.RLock()
-	data, ok := s.icons[key]
+	ic, ok := s.icons[key]
 	s.mu.RUnlock()
 	if !ok {
 		http.NotFound(w, r)
@@ -147,5 +161,5 @@ func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
-	_, _ = w.Write(data)
+	_, _ = w.Write(ic.data)
 }

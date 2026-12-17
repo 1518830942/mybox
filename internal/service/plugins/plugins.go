@@ -209,6 +209,8 @@ type Service struct {
 	vms             map[string]*pluginVM
 	views           map[string]PluginView
 	windows         map[string]FloatingWindowState
+	kvMu            sync.RWMutex
+	kvCache         map[string]map[string]string
 	musicState      MusicState
 	directHTTP      *http.Client
 	proxyHTTP       *http.Client
@@ -245,6 +247,7 @@ func New(st *store.Store, mediaSrv *media.Server, todoSvc *todo.Service, opts Op
 		vms:        make(map[string]*pluginVM),
 		views:      make(map[string]PluginView),
 		windows:    make(map[string]FloatingWindowState),
+		kvCache:    make(map[string]map[string]string),
 		musicState: MusicState{Index: -1},
 		directHTTP: netutil.DirectClient(15 * time.Second),
 		proxyHTTP:  netutil.SystemProxyClient(15 * time.Second),
@@ -562,6 +565,9 @@ func (s *Service) Uninstall(pluginID string) error {
 	s.mu.Unlock()
 
 	s.closePluginFloatingWindows(pluginID)
+	s.kvMu.Lock()
+	delete(s.kvCache, pluginID)
+	s.kvMu.Unlock()
 	if dir != "" {
 		_ = os.RemoveAll(dir)
 	}
@@ -594,20 +600,41 @@ func (s *Service) closePluginFloatingWindows(pluginID string) {
 	}
 }
 
-// StorageGet reads a namespaced KV value for pluginID.
+// StorageGet reads a namespaced KV value for pluginID (backed by an in-memory write-through cache).
 func (s *Service) StorageGet(pluginID, key string) (string, error) {
 	if err := s.requirePermission(pluginID, "storage"); err != nil {
 		return "", err
 	}
-	var val string
-	err := s.store.DB().QueryRow(`SELECT value FROM plugin_kv WHERE plugin_id = ? AND key = ?`, pluginID, key).Scan(&val)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	s.kvMu.RLock()
+	if ns, ok := s.kvCache[pluginID]; ok {
+		if val, hit := ns[key]; hit {
+			s.kvMu.RUnlock()
+			return val, nil
+		}
 	}
-	return val, err
+	s.kvMu.RUnlock()
+
+	var val string
+	err := s.store.ReadDB().QueryRow(`SELECT value FROM plugin_kv WHERE plugin_id = ? AND key = ?`, pluginID, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		val = ""
+		err = nil
+	}
+	if err != nil {
+		return "", err
+	}
+	s.kvMu.Lock()
+	ns := s.kvCache[pluginID]
+	if ns == nil {
+		ns = make(map[string]string)
+		s.kvCache[pluginID] = ns
+	}
+	ns[key] = val
+	s.kvMu.Unlock()
+	return val, nil
 }
 
-// StorageSet writes a namespaced KV value for pluginID.
+// StorageSet writes a namespaced KV value for pluginID, short-circuiting no-op writes.
 func (s *Service) StorageSet(pluginID, key, value string) error {
 	if err := s.requirePermission(pluginID, "storage"); err != nil {
 		return err
@@ -615,11 +642,31 @@ func (s *Service) StorageSet(pluginID, key, value string) error {
 	if strings.TrimSpace(key) == "" {
 		return errors.New("storage key 不能为空")
 	}
+	s.kvMu.RLock()
+	if ns, ok := s.kvCache[pluginID]; ok {
+		if prev, hit := ns[key]; hit && prev == value {
+			s.kvMu.RUnlock()
+			return nil
+		}
+	}
+	s.kvMu.RUnlock()
+
 	_, err := s.store.DB().Exec(`
 INSERT INTO plugin_kv(plugin_id, key, value, updated_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		pluginID, key, value, time.Now().Unix())
-	return err
+	if err != nil {
+		return err
+	}
+	s.kvMu.Lock()
+	ns := s.kvCache[pluginID]
+	if ns == nil {
+		ns = make(map[string]string)
+		s.kvCache[pluginID] = ns
+	}
+	ns[key] = value
+	s.kvMu.Unlock()
+	return nil
 }
 
 // StorageRemove deletes one key from pluginID's KV namespace.
@@ -628,7 +675,15 @@ func (s *Service) StorageRemove(pluginID, key string) error {
 		return err
 	}
 	_, err := s.store.DB().Exec(`DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?`, pluginID, key)
-	return err
+	if err != nil {
+		return err
+	}
+	s.kvMu.Lock()
+	if ns, ok := s.kvCache[pluginID]; ok {
+		delete(ns, key)
+	}
+	s.kvMu.Unlock()
+	return nil
 }
 
 // PluginHTTPRequest performs an allowlisted, redirect-guarded HTTP request on behalf of pluginID.

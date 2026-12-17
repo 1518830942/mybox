@@ -14,57 +14,8 @@ import (
 // ==================== 1. 应用启动 + 统一命令入口 ====================
 
 func (a *App) renderAppsView() {
-	cmds := a.matchedCommands.Get()
-	items := a.appItems.Get()
-	selIdx := a.selectedIdx.Get()
-
-	// Matched JS plugin commands appear first (e.g., "bz 晴天", "bq 便签")
-	if len(cmds) > 0 {
-		ui.Text("匹配的插件命令").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			for i, cmd := range cmds {
-				c := cmd
-				active := selIdx == i
-				bg := colorCardBg
-				border := s.Palette.Border
-				if active {
-					bg = s.Palette.Selection
-					border = s.Palette.Accent
-				}
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(9, 12),
-					s.Radius(10),
-					s.Background(bg),
-					s.BorderWidth(1),
-					s.BorderColor(border),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(10),
-					s.Cursor(s.CursorPointer),
-				).OnClick(func() {
-					a.openPlugin(c.PluginID, c.FeatureCode, a.query.Peek())
-				}).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
-						a.avatarOrImage("", 32, 8, c.PluginName, true)
-						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
-							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-								ui.Text(c.PluginName).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
-								pillTag("插件 · "+c.MatchedCmd, true)
-							})
-							ui.Text(c.Explain).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
-						})
-					})
-					smallButton("进入插件", true, false, func() {
-						a.openPlugin(c.PluginID, c.FeatureCode, a.query.Peek())
-					})
-				})
-			}
-		})
-	}
-
-	// Quick launcher shortcuts row when query is empty
-	if strings.TrimSpace(a.query.Get()) == "" {
+	// Quick launcher shortcuts row (only re-evaluates when empty/non-empty flips).
+	ui.Show(func() bool { return strings.TrimSpace(a.query.Get()) == "" }, func() {
 		ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
 			ui.Text("常用入口").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 			smallButton("B 站音乐", false, false, func() { a.openPlugin("bili-music", "bili-music", "") })
@@ -80,247 +31,310 @@ func (a *App) renderAppsView() {
 				}
 			})
 		})
-	}
+	})
 
-	if len(items) == 0 && len(cmds) == 0 {
-		emptyState("没有找到匹配的应用或插件", "试试输入拼音首字母（如 wx、qq），或输入 f/v/t/c 切换模块")
-		return
-	}
+	// Results list: tracks matchedCommands & appItems, while per-row DynamicOn isolates selectedIdx changes.
+	ui.Dynamic(func() {
+		cmds := a.matchedCommands.Get()
+		items := a.appItems.Get()
 
-	if len(items) > 0 {
-		ui.Text(fmt.Sprintf("本机应用（%d）", len(items))).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			for idx, it := range items {
-				appItem := it
-				rowIdx := len(cmds) + idx
-				active := selIdx == rowIdx
-				bg := colorCardBg
-				border := s.Palette.Border
-				if active {
-					bg = s.Palette.Selection
-					border = s.Palette.Accent
-				}
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(8, 12),
-					s.Radius(10),
-					s.Background(bg),
-					s.BorderWidth(1),
-					s.BorderColor(border),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(10),
-					s.Cursor(s.CursorPointer),
-				).OnClick(func() {
-					if a.svc.Apps != nil {
-						if err := a.svc.Apps.Launch(appItem.Path); err != nil {
-							a.toast("启动失败："+err.Error(), true)
-						} else {
-							a.refreshApps()
+		if len(cmds) > 0 {
+			ui.Text("匹配的插件命令").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				for i, cmd := range cmds {
+					c := cmd
+					rowIdx := i
+					ui.DynamicOn(func() bool { return a.selectedIdx.Get() == rowIdx }, func(active bool) {
+						bg := colorCardBg
+						border := s.Palette.Border
+						if active {
+							bg = s.Palette.Selection
+							border = s.Palette.Accent
 						}
-					}
-				}).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
-						a.avatarOrImage(appItem.IconURL, 32, 8, appItem.Name, false)
-						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
-							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-								ui.Text(appItem.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
-								if appItem.LaunchCount > 0 {
-									pillTag(fmt.Sprintf("常用 %d", appItem.LaunchCount), true)
-								}
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(9, 12),
+							s.Radius(10),
+							s.Background(bg),
+							s.BorderWidth(1),
+							s.BorderColor(border),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(10),
+							s.Cursor(s.CursorPointer),
+						).OnClick(func() {
+							a.openPlugin(c.PluginID, c.FeatureCode, a.query.Peek())
+						}).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+								a.avatarOrImage("", 32, 8, c.PluginName, true)
+								ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+									ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+										ui.Text(c.PluginName).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+										pillTag("插件 · "+c.MatchedCmd, true)
+									})
+									ui.Text(c.Explain).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+								})
 							})
-							sub := appItem.Path
-							if appItem.PinyinAbbr != "" && appItem.PinyinAbbr != strings.ToLower(appItem.Name) {
-								sub = appItem.PinyinAbbr + " · " + appItem.Path
-							}
-							ui.Text(sub).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+							smallButton("进入插件", true, false, func() {
+								a.openPlugin(c.PluginID, c.FeatureCode, a.query.Peek())
+							})
 						})
 					})
-					smallButton("启动", active, false, func() {
-						if a.svc.Apps != nil {
-							if err := a.svc.Apps.Launch(appItem.Path); err != nil {
-								a.toast("启动失败："+err.Error(), true)
-							} else {
-								a.refreshApps()
-							}
+				}
+			})
+		}
+
+		if len(items) == 0 && len(cmds) == 0 {
+			emptyState("没有找到匹配的应用或插件", "试试输入拼音首字母（如 wx、qq），或输入 f/v/t/c 切换模块")
+			return
+		}
+
+		if len(items) > 0 {
+			ui.Text(fmt.Sprintf("本机应用（%d）", len(items))).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				for idx, it := range items {
+					appItem := it
+					rowIdx := len(cmds) + idx
+					ui.DynamicOn(func() bool { return a.selectedIdx.Get() == rowIdx }, func(active bool) {
+						bg := colorCardBg
+						border := s.Palette.Border
+						if active {
+							bg = s.Palette.Selection
+							border = s.Palette.Accent
 						}
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(8, 12),
+							s.Radius(10),
+							s.Background(bg),
+							s.BorderWidth(1),
+							s.BorderColor(border),
+							s.Align(s.Center),
+							s.Justify(s.SpaceBetween),
+							s.Gap(10),
+							s.Cursor(s.CursorPointer),
+						).OnClick(func() {
+							if a.svc.Apps != nil {
+								if err := a.svc.Apps.Launch(appItem.Path); err != nil {
+									a.toast("启动失败："+err.Error(), true)
+								} else {
+									a.refreshApps()
+								}
+							}
+						}).Children(func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+								a.avatarOrImage(appItem.IconURL, 32, 8, appItem.Name, false)
+								ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+									ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+										ui.Text(appItem.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
+										if appItem.LaunchCount > 0 {
+											pillTag(fmt.Sprintf("常用 %d", appItem.LaunchCount), true)
+										}
+									})
+									sub := appItem.Path
+									if appItem.PinyinAbbr != "" && appItem.PinyinAbbr != strings.ToLower(appItem.Name) {
+										sub = appItem.PinyinAbbr + " · " + appItem.Path
+									}
+									ui.Text(sub).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+								})
+							})
+							smallButton("启动", active, false, func() {
+								if a.svc.Apps != nil {
+									if err := a.svc.Apps.Launch(appItem.Path); err != nil {
+										a.toast("启动失败："+err.Error(), true)
+									} else {
+										a.refreshApps()
+									}
+								}
+							})
+						})
 					})
-				})
-			}
-		})
-	}
+				}
+			})
+		}
+	})
 }
 
 // ==================== 2. 文件搜索（Go 极速索引） ====================
 
 func (a *App) renderFilesView() {
-	res := a.fileResult.Get()
-	kind := a.fileKind.Get()
-	rootsOpen := a.fileRootsOpen.Get()
-	selIdx := a.selectedIdx.Get()
+	// Filter bar + stats (decoupled from list selection & row redraws).
+	ui.Dynamic(func() {
+		res := a.fileResult.Get()
+		kind := a.fileKind.Get()
+		rootsOpen := a.fileRootsOpen.Get()
 
-	// Filter bar + stats
-	ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-		ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
-			kinds := []struct{ id, label string }{
-				{"all", "全部"},
-				{"file", "文件"},
-				{"dir", "文件夹"},
-				{"doc", "文档"},
-				{"image", "图片"},
-			}
-			for _, k := range kinds {
-				kid := k.id
-				chipButton(k.label, kind == kid, func() {
-					a.fileKind.Set(kid)
-					a.refreshFiles()
-				})
-			}
-		})
-
-		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-			statText := fmt.Sprintf("%.1fms · %d / %d 条", res.ElapsedMs, res.TotalMatched, res.Stats.TotalEntries)
-			if res.Stats.Indexing {
-				statText = "正在更新索引…"
-			}
-			pillTag(statText, false)
-			smallButton("索引目录", rootsOpen, false, func() {
-				a.fileRootsOpen.Set(!rootsOpen)
-			})
-			smallButton("重建索引", false, false, func() {
-				if a.svc.Files != nil {
-					go func() {
-						err := a.svc.Files.RebuildIndex()
-						a.postUI(func() {
-							if err != nil {
-								a.toast("重建索引失败："+err.Error(), true)
-							} else {
-								a.refreshFiles()
-								a.toast("文件索引已更新完成", false)
-							}
-						})
-					}()
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Gap(5), s.Wrap(true)).Children(func() {
+				kinds := []struct{ id, label string }{
+					{"all", "全部"},
+					{"file", "文件"},
+					{"dir", "文件夹"},
+					{"doc", "文档"},
+					{"image", "图片"},
 				}
+				for _, k := range kinds {
+					kid := k.id
+					chipButton(k.label, kind == kid, func() {
+						a.fileKind.Set(kid)
+						a.refreshFiles()
+					})
+				}
+			})
+
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				statText := fmt.Sprintf("%.2fms · %d / %d 条", res.ElapsedMs, res.TotalMatched, res.Stats.TotalEntries)
+				if res.Stats.Indexing {
+					statText = "正在更新索引…"
+				}
+				pillTag(statText, false)
+				smallButton("索引目录", rootsOpen, false, func() {
+					a.fileRootsOpen.Set(!rootsOpen)
+				})
+				smallButton("重建索引", false, false, func() {
+					if a.svc.Files != nil {
+						go func() {
+							err := a.svc.Files.RebuildIndex()
+							a.postUI(func() {
+								if err != nil {
+									a.toast("重建索引失败："+err.Error(), true)
+								} else {
+									a.refreshFiles()
+									a.toast("文件索引已更新完成", false)
+								}
+							})
+						}()
+					}
+				})
 			})
 		})
 	})
 
 	// Expandable Index Roots Management
-	if rootsOpen {
-		ui.Column().Style(s.Width(s.Fill), cardStyle(12), s.Gap(8)).Children(func() {
-			ui.Text("监听与索引目录（增删改实时同步）").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-				ti := ui.TextInput(a.fileRootInput).Placeholder("输入要加入搜索的目录路径，如 ~/Documents 或 /Users/...").Label("新增索引目录")
-				ti.Style(s.Grow(1))
-				smallButton("添加目录", true, false, func() {
-					p := strings.TrimSpace(a.fileRootInput.Peek())
-					if p == "" || a.svc.Files == nil {
-						return
-					}
-					if _, err := a.svc.Files.AddRoot(p); err != nil {
-						a.toast("添加索引目录失败："+err.Error(), true)
-					} else {
-						a.fileRootInput.Set("")
-						a.refreshFiles()
-						a.toast("已添加索引目录："+p, false)
-					}
+	ui.Show(a.fileRootsOpen.Get, func() {
+		ui.Dynamic(func() {
+			res := a.fileResult.Get()
+			ui.Column().Style(s.Width(s.Fill), cardStyle(12), s.Gap(8)).Children(func() {
+				ui.Text("监听与索引目录（增删改实时同步）").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+					ti := ui.TextInput(a.fileRootInput).Placeholder("输入要加入搜索的目录路径，如 ~/Documents 或 /Users/...").Label("新增索引目录")
+					ti.Style(s.Grow(1))
+					smallButton("添加目录", true, false, func() {
+						p := strings.TrimSpace(a.fileRootInput.Peek())
+						if p == "" || a.svc.Files == nil {
+							return
+						}
+						if _, err := a.svc.Files.AddRoot(p); err != nil {
+							a.toast("添加索引目录失败："+err.Error(), true)
+						} else {
+							a.fileRootInput.Set("")
+							a.refreshFiles()
+							a.toast("已添加索引目录："+p, false)
+						}
+					})
 				})
-			})
-			if len(res.Stats.Roots) == 0 {
-				ui.Text("暂无索引目录，添加一个目录即可开始毫秒级文件搜索").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-			} else {
-				for _, rt := range res.Stats.Roots {
-					root := rt
-					ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text(root.Path).Style(s.FontSize(11.5), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(s.Px(0)))
-						smallButton("移除", false, true, func() {
-							if a.svc.Files != nil {
-								if _, err := a.svc.Files.RemoveRoot(root.ID); err != nil {
-									a.toast("移除目录失败："+err.Error(), true)
-								} else {
-									a.refreshFiles()
-									a.toast("已移除索引目录", false)
+				if len(res.Stats.Roots) == 0 {
+					ui.Text("暂无索引目录，添加一个目录即可开始毫秒级文件搜索").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				} else {
+					for _, rt := range res.Stats.Roots {
+						root := rt
+						ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text(root.Path).Style(s.FontSize(11.5), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(s.Px(0)))
+							smallButton("移除", false, true, func() {
+								if a.svc.Files != nil {
+									if _, err := a.svc.Files.RemoveRoot(root.ID); err != nil {
+										a.toast("移除目录失败："+err.Error(), true)
+									} else {
+										a.refreshFiles()
+										a.toast("已移除索引目录", false)
+									}
 								}
+							})
+						})
+					}
+				}
+			})
+		})
+	})
+
+	// File search result list: each row uses DynamicOn(selectedIdx == idx) so ↑/↓ only repaints 2 rows instead of 80.
+	ui.Dynamic(func() {
+		res := a.fileResult.Get()
+		if len(res.Items) == 0 {
+			emptyState("没有找到匹配的文件", "输入文件名、拼音首字母，或使用 ext:pdf、dir: 等语法筛选")
+			return
+		}
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			for idx, it := range res.Items {
+				fi := it
+				rowIdx := idx
+				ui.DynamicOn(func() bool { return a.selectedIdx.Get() == rowIdx }, func(active bool) {
+					bg := colorCardBg
+					border := s.Palette.Border
+					if active {
+						bg = s.Palette.Selection
+						border = s.Palette.Accent
+					}
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(9, 12),
+						s.Radius(10),
+						s.Background(bg),
+						s.BorderWidth(1),
+						s.BorderColor(border),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Wrap(true),
+						s.Gap(8),
+					).Children(func() {
+						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(180))).Children(func() {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+								tag := "文件"
+								if fi.IsDir {
+									tag = "目录"
+								} else if fi.Ext != "" {
+									tag = strings.ToUpper(strings.TrimPrefix(fi.Ext, "."))
+								}
+								pillTag(tag, fi.IsDir)
+								ui.Text(fi.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
+							})
+							meta := fi.Dir
+							if !fi.IsDir && fi.Size > 0 {
+								meta = humanBytes(fi.Size) + " · " + fi.Dir
 							}
+							ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+						})
+
+						ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Wrap(true)).Children(func() {
+							smallButton("打开", true, false, func() {
+								if a.svc.Files != nil {
+									if err := a.svc.Files.OpenFile(fi.Path); err != nil {
+										a.toast("打开失败："+err.Error(), true)
+									}
+								}
+							})
+							smallButton("定位", false, false, func() {
+								if a.svc.Files != nil {
+									_ = a.svc.Files.RevealFile(fi.Path)
+								}
+							})
+							if !fi.IsDir {
+								smallButton("归档", false, false, func() {
+									a.vaultSourceInput.Set(fi.Path)
+									a.vaultFileInOpen.Set(true)
+									a.suggestVaultForCurrent()
+									a.switchTab("vault")
+								})
+							}
+							smallButton("加待办", false, false, func() {
+								a.addPathsToTodo([]string{fi.Path})
+							})
 						})
 					})
-				}
+				})
 			}
 		})
-	}
-
-	if len(res.Items) == 0 {
-		emptyState("没有找到匹配的文件", "输入文件名、拼音首字母，或使用 ext:pdf、dir: 等语法筛选")
-		return
-	}
-
-	ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-		for idx, it := range res.Items {
-			fi := it
-			active := selIdx == idx
-			bg := colorCardBg
-			border := s.Palette.Border
-			if active {
-				bg = s.Palette.Selection
-				border = s.Palette.Accent
-			}
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(9, 12),
-				s.Radius(10),
-				s.Background(bg),
-				s.BorderWidth(1),
-				s.BorderColor(border),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.Wrap(true),
-				s.Gap(8),
-			).Children(func() {
-				ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(180))).Children(func() {
-					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-						tag := "文件"
-						if fi.IsDir {
-							tag = "目录"
-						} else if fi.Ext != "" {
-							tag = strings.ToUpper(strings.TrimPrefix(fi.Ext, "."))
-						}
-						pillTag(tag, fi.IsDir)
-						ui.Text(fi.Name).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
-					})
-					meta := fi.Dir
-					if !fi.IsDir && fi.Size > 0 {
-						meta = humanBytes(fi.Size) + " · " + fi.Dir
-					}
-					ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
-				})
-
-				ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Wrap(true)).Children(func() {
-					smallButton("打开", true, false, func() {
-						if a.svc.Files != nil {
-							if err := a.svc.Files.OpenFile(fi.Path); err != nil {
-								a.toast("打开失败："+err.Error(), true)
-							}
-						}
-					})
-					smallButton("定位", false, false, func() {
-						if a.svc.Files != nil {
-							_ = a.svc.Files.RevealFile(fi.Path)
-						}
-					})
-					if !fi.IsDir {
-						smallButton("归档", false, false, func() {
-							a.vaultSourceInput.Set(fi.Path)
-							a.vaultFileInOpen.Set(true)
-							a.suggestVaultForCurrent()
-							a.switchTab("vault")
-						})
-					}
-					smallButton("加待办", false, false, func() {
-						a.addPathsToTodo([]string{fi.Path})
-					})
-				})
-			})
-		}
 	})
 }
 

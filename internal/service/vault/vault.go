@@ -211,7 +211,7 @@ func (s *Service) RemoveProject(projectID string) error {
 
 // ListProjects returns all bound department/project vaults with summary counts.
 func (s *Service) ListProjects() ([]VaultProject, error) {
-	rows, err := s.store.DB().Query(`
+	rows, err := s.store.ReadDB().Query(`
 SELECT p.id, p.department, p.project, p.dir_path, p.created_at,
        (SELECT COUNT(1) FROM vault_docs d WHERE d.project_id = p.id) AS doc_cnt,
        (SELECT COUNT(1) FROM vault_versions v JOIN vault_docs d ON v.doc_id = d.id WHERE d.project_id = p.id) AS ver_cnt
@@ -489,15 +489,16 @@ func (s *Service) SetActiveVersion(docID, versionID string) (VaultDoc, error) {
 func (s *Service) ListDocs(projectID, query string) ([]VaultDoc, error) {
 	var rows *sql.Rows
 	var err error
+	rdb := s.store.ReadDB()
 	if strings.TrimSpace(projectID) != "" {
-		rows, err = s.store.DB().Query(`
+		rows, err = rdb.Query(`
 SELECT d.id, d.project_id, p.department, p.project, p.dir_path, d.doc_name, d.ext, d.active_version_id, d.updated_at
 FROM vault_docs d
 JOIN vault_projects p ON d.project_id = p.id
 WHERE d.project_id = ?
 ORDER BY d.updated_at DESC, d.doc_name ASC`, projectID)
 	} else {
-		rows, err = s.store.DB().Query(`
+		rows, err = rdb.Query(`
 SELECT d.id, d.project_id, p.department, p.project, p.dir_path, d.doc_name, d.ext, d.active_version_id, d.updated_at
 FROM vault_docs d
 JOIN vault_projects p ON d.project_id = p.id
@@ -509,30 +510,80 @@ ORDER BY d.updated_at DESC, d.doc_name ASC`)
 	defer rows.Close()
 
 	docs := make([]VaultDoc, 0)
+	activeByDoc := make(map[string]string)
 	for rows.Next() {
 		var d VaultDoc
 		if err := rows.Scan(&d.ID, &d.ProjectID, &d.Department, &d.Project, &d.DirPath, &d.DocName, &d.Ext, &d.ActiveVersionID, &d.UpdatedAt); err != nil {
 			return nil, err
 		}
 		docs = append(docs, d)
+		activeByDoc[d.ID] = d.ActiveVersionID
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	q := strings.TrimSpace(query)
-	filtered := make([]VaultDoc, 0, len(docs))
-	for i := range docs {
-		d := &docs[i]
-		vers, err := s.listVersionsForDoc(d.ID, d.ActiveVersionID)
+	versByDoc := make(map[string][]VaultVersion, len(docs))
+	if len(docs) > 0 {
+		var vRows *sql.Rows
+		if strings.TrimSpace(projectID) != "" {
+			vRows, err = rdb.Query(`
+SELECT v.id, v.doc_id, v.version_label, v.file_path, v.note, v.file_size, v.created_at
+FROM vault_versions v
+JOIN vault_docs d ON v.doc_id = d.id
+WHERE d.project_id = ?
+ORDER BY v.created_at DESC`, projectID)
+		} else {
+			vRows, err = rdb.Query(`
+SELECT id, doc_id, version_label, file_path, note, file_size, created_at
+FROM vault_versions
+ORDER BY created_at DESC`)
+		}
 		if err != nil {
 			return nil, err
 		}
+		for vRows.Next() {
+			var v VaultVersion
+			if err := vRows.Scan(&v.ID, &v.DocID, &v.VersionLabel, &v.FilePath, &v.Note, &v.FileSize, &v.CreatedAt); err != nil {
+				_ = vRows.Close()
+				return nil, err
+			}
+			v.FileName = filepath.Base(v.FilePath)
+			v.IsActive = v.ID == activeByDoc[v.DocID]
+			_, statErr := os.Stat(v.FilePath)
+			v.Exists = statErr == nil
+			versByDoc[v.DocID] = append(versByDoc[v.DocID], v)
+		}
+		if err := vRows.Err(); err != nil {
+			_ = vRows.Close()
+			return nil, err
+		}
+		_ = vRows.Close()
+	}
+
+	qLower, qCompact := pinyin.NormalizeQuery(query)
+	filtered := make([]VaultDoc, 0, len(docs))
+	for i := range docs {
+		d := &docs[i]
+		vers := versByDoc[d.ID]
+		if vers == nil {
+			vers = []VaultVersion{}
+		} else {
+			slices.SortStableFunc(vers, func(a, b VaultVersion) int {
+				if a.IsActive != b.IsActive {
+					if a.IsActive {
+						return -1
+					}
+					return 1
+				}
+				return compareVersionLabelsDesc(a.VersionLabel, b.VersionLabel)
+			})
+		}
 		d.Versions = vers
 
-		if q != "" {
-			combined := d.DocName + d.Ext + " " + d.Department + " " + d.Project
-			if pinyin.MatchScore(pinyin.Build(combined), q) == 0 {
+		if qLower != "" {
+			built := pinyin.Build(d.DocName + d.Ext + " " + d.Department + " " + d.Project)
+			if pinyin.MatchScoreNormalized(&built, qLower, qCompact) == 0 {
 				continue
 			}
 		}

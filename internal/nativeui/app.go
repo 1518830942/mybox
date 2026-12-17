@@ -117,12 +117,16 @@ type App struct {
 	hideOnBlurSig *ui.Signal[bool]
 	themeIdxSig   *ui.Signal[int]
 
-	// Remote image decoding cache (icons, todo screenshots, Bilibili covers)
-	imgMu      sync.RWMutex
-	imgCache   map[string]ui.ImageSource
-	imgLoading map[string]bool
-	imgVersion *ui.Signal[int]
-	imgHTTP    *http.Client
+	// Image decoding cache with per-URL reactive signals & direct memory/disk bypass (zero local HTTP).
+	imgMu    sync.RWMutex
+	imgCache map[string]*imgCacheEntry
+	imgHTTP  *http.Client
+}
+
+type imgCacheEntry struct {
+	src     ui.ImageSource
+	ready   *ui.Signal[bool]
+	loading bool
 }
 
 // New creates the Native UI application controller and hydrates initial state from Go services.
@@ -203,9 +207,7 @@ func New(svc Services) *App {
 		shortcutInput:      ui.NewSignal(cfgView.Config.Shortcut),
 		hideOnBlurSig:      ui.NewSignal(cfgView.Config.HideOnBlur),
 		themeIdxSig:        ui.NewSignal(themeIdx),
-		imgCache:           make(map[string]ui.ImageSource),
-		imgLoading:         make(map[string]bool),
-		imgVersion:         ui.NewSignal(0),
+		imgCache:           make(map[string]*imgCacheEntry),
 		imgHTTP:            netutil.DirectClient(8 * time.Second),
 	}
 
@@ -549,58 +551,97 @@ func (a *App) refreshSettings() {
 	a.hideOnBlurSig.Set(v.Config.HideOnBlur)
 }
 
-// loadRemoteImage fetches & decodes a loopback icon/thumbnail/cover image asynchronously.
+// loadRemoteImage resolves local app icons & todo attachments directly from memory/disk
+// (zero loopback TCP HTTP), and fetches remote cover images asynchronously with per-URL signal updates.
 func (a *App) loadRemoteImage(imgURL string) ui.ImageSource {
 	if strings.TrimSpace(imgURL) == "" {
 		return nil
 	}
-	_ = a.imgVersion.Get()
 
 	a.imgMu.RLock()
-	src, cached := a.imgCache[imgURL]
-	loading := a.imgLoading[imgURL]
+	entry, exists := a.imgCache[imgURL]
 	a.imgMu.RUnlock()
-	if cached {
-		return src
+
+	if !exists {
+		a.imgMu.Lock()
+		entry, exists = a.imgCache[imgURL]
+		if !exists {
+			if len(a.imgCache) >= 512 {
+				clear(a.imgCache)
+			}
+			entry = &imgCacheEntry{ready: ui.NewSignal(false)}
+			// Fast synchronous zero-HTTP path for local in-memory app icons and local todo attachments.
+			if raw, ok := a.tryLoadLocalImageBytes(imgURL); ok {
+				if decoded, err := ui.DecodeImage(raw); err == nil && decoded != nil {
+					entry.src = decoded
+					entry.ready.Set(true)
+				}
+			}
+			a.imgCache[imgURL] = entry
+		}
+		a.imgMu.Unlock()
 	}
-	if loading {
-		return nil
+
+	// Track ONLY this URL's signal so loading one icon never redraws unrelated rows.
+	if entry.ready.Get() {
+		a.imgMu.RLock()
+		src := entry.src
+		a.imgMu.RUnlock()
+		return src
 	}
 
 	a.imgMu.Lock()
-	if a.imgLoading[imgURL] {
+	if entry.loading {
 		a.imgMu.Unlock()
 		return nil
 	}
-	a.imgLoading[imgURL] = true
+	entry.loading = true
 	a.imgMu.Unlock()
 
-	go func(u string) {
+	go func(u string, ent *imgCacheEntry) {
 		var data []byte
-		resp, err := a.imgHTTP.Get(u)
-		if err == nil {
-			if resp.StatusCode < 400 {
-				data, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if raw, ok := a.tryLoadLocalImageBytes(u); ok {
+			data = raw
+		} else {
+			resp, err := a.imgHTTP.Get(u)
+			if err == nil {
+				if resp.StatusCode < 400 {
+					data, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+				}
+				resp.Body.Close()
 			}
-			resp.Body.Close()
 		}
 		var decoded ui.ImageSource
 		if len(data) > 0 {
 			decoded, _ = ui.DecodeImage(data)
 		}
 		a.imgMu.Lock()
-		delete(a.imgLoading, u)
+		ent.loading = false
 		if decoded != nil {
-			a.imgCache[u] = decoded
+			ent.src = decoded
 		}
 		a.imgMu.Unlock()
 		if decoded != nil {
 			a.postUI(func() {
-				a.imgVersion.Update(func(v int) int { return v + 1 })
+				ent.ready.Set(true)
 			})
 		}
-	}(imgURL)
+	}(imgURL, entry)
 	return nil
+}
+
+func (a *App) tryLoadLocalImageBytes(imgURL string) ([]byte, bool) {
+	if a.svc.Apps != nil && strings.Contains(imgURL, "/icons/") {
+		if b, ok := a.svc.Apps.IconBytesByURL(imgURL); ok && len(b) > 0 {
+			return b, true
+		}
+	}
+	if a.svc.Todo != nil && strings.Contains(imgURL, "/attachments/") {
+		if b, ok := a.svc.Todo.AttachmentBytesByURL(imgURL); ok && len(b) > 0 {
+			return b, true
+		}
+	}
+	return nil, false
 }
 
 func (a *App) avatarOrImage(imgURL string, size float32, radius float32, fallback string, accent bool) {
@@ -731,24 +772,30 @@ func (a *App) MainView() {
 				s.Padding(12, 14),
 				s.Gap(10),
 			).Children(func() {
-				ui.Dynamic(func() {
+				ui.DynamicOn(func() string {
 					if pid := a.runningPluginID.Get(); pid != "" {
-						a.renderRunningPluginView(pid)
+						return "plugin:" + pid
+					}
+					return "tab:" + a.tab.Get()
+				}, func(route string) {
+					if strings.HasPrefix(route, "plugin:") {
+						pid := strings.TrimPrefix(route, "plugin:")
+						ui.Dynamic(func() { a.renderRunningPluginView(pid) })
 						return
 					}
-					switch a.tab.Get() {
+					switch strings.TrimPrefix(route, "tab:") {
 					case "files":
 						a.renderFilesView()
 					case "vault":
-						a.renderVaultView()
+						ui.Dynamic(a.renderVaultView)
 					case "todo":
-						a.renderTodoView()
+						ui.Dynamic(a.renderTodoView)
 					case "favorites":
-						a.renderFavoritesView()
+						ui.Dynamic(a.renderFavoritesView)
 					case "plugins":
-						a.renderPluginsManagerView()
+						ui.Dynamic(a.renderPluginsManagerView)
 					case "settings":
-						a.renderSettingsView()
+						ui.Dynamic(a.renderSettingsView)
 					default:
 						a.renderAppsView()
 					}

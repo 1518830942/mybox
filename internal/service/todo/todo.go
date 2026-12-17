@@ -216,10 +216,24 @@ func (s *Service) QuickAddFromClipboard() (TodoItem, error) {
 }
 
 // List returns todos filtered by status ("all" | "todo" | "done") and optional fuzzy/pinyin query.
+// Uses single-pass attachment batch loading (zero N+1 queries) via the WAL reader pool.
 func (s *Service) List(filter, query string) (Summary, error) {
+	rdb := s.store.ReadDB()
 	var todoCnt, doneCnt int
-	_ = s.store.DB().QueryRow(`SELECT COUNT(1) FROM todos WHERE status = 'todo'`).Scan(&todoCnt)
-	_ = s.store.DB().QueryRow(`SELECT COUNT(1) FROM todos WHERE status = 'done'`).Scan(&doneCnt)
+	if cRows, err := rdb.Query(`SELECT status, COUNT(1) FROM todos GROUP BY status`); err == nil {
+		for cRows.Next() {
+			var st string
+			var cnt int
+			if cRows.Scan(&st, &cnt) == nil {
+				if st == "todo" {
+					todoCnt = cnt
+				} else if st == "done" {
+					doneCnt = cnt
+				}
+			}
+		}
+		_ = cRows.Close()
+	}
 
 	sqlStr := `
 SELECT id, title, note, status, source_type, source_ref, created_at, completed_at
@@ -232,7 +246,7 @@ FROM todos`
 	}
 	sqlStr += ` ORDER BY CASE status WHEN 'todo' THEN 0 ELSE 1 END, created_at DESC`
 
-	rows, err := s.store.DB().Query(sqlStr, args...)
+	rows, err := rdb.Query(sqlStr, args...)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -250,15 +264,41 @@ FROM todos`
 		return Summary{}, err
 	}
 
-	q := strings.TrimSpace(query)
-	out := make([]TodoItem, 0, len(all))
-	for i := range all {
-		atts, err := s.listAttachments(all[i].ID)
+	attByTodo := make(map[string][]Attachment, len(all))
+	if len(all) > 0 {
+		aRows, err := rdb.Query(`
+SELECT id, todo_id, kind, label, target, managed, created_at
+FROM todo_attachments
+ORDER BY created_at ASC`)
 		if err != nil {
 			return Summary{}, err
 		}
+		for aRows.Next() {
+			var a Attachment
+			var managedInt int
+			if err := aRows.Scan(&a.ID, &a.TodoID, &a.Kind, &a.Label, &a.Target, &managedInt, &a.CreatedAt); err != nil {
+				_ = aRows.Close()
+				return Summary{}, err
+			}
+			a.Managed = managedInt == 1
+			attByTodo[a.TodoID] = append(attByTodo[a.TodoID], s.hydrateAttachment(a))
+		}
+		if err := aRows.Err(); err != nil {
+			_ = aRows.Close()
+			return Summary{}, err
+		}
+		_ = aRows.Close()
+	}
+
+	qLower, qCompact := pinyin.NormalizeQuery(query)
+	out := make([]TodoItem, 0, len(all))
+	for i := range all {
+		atts := attByTodo[all[i].ID]
+		if atts == nil {
+			atts = []Attachment{}
+		}
 		all[i].Attachments = atts
-		if q != "" {
+		if qLower != "" {
 			var sb strings.Builder
 			sb.WriteString(all[i].Title)
 			sb.WriteByte(' ')
@@ -267,7 +307,8 @@ FROM todos`
 				sb.WriteByte(' ')
 				sb.WriteString(a.Label)
 			}
-			if pinyin.MatchScore(pinyin.Build(sb.String()), q) == 0 {
+			built := pinyin.Build(sb.String())
+			if pinyin.MatchScoreNormalized(&built, qLower, qCompact) == 0 {
 				continue
 			}
 		}
@@ -493,6 +534,34 @@ func (s *Service) RevealAttachment(attachmentID string) error {
 	}
 }
 
+// AttachmentBytesByURL reads registered local attachment image bytes straight from disk
+// without loopback HTTP round-trips (enforcing the same database ID allowlist).
+func (s *Service) AttachmentBytesByURL(previewURL string) ([]byte, bool) {
+	const marker = "/attachments/"
+	pos := strings.Index(previewURL, marker)
+	if pos < 0 {
+		return nil, false
+	}
+	attID := previewURL[pos+len(marker):]
+	if q := strings.IndexByte(attID, '?'); q >= 0 {
+		attID = attID[:q]
+	}
+	attID = strings.TrimSpace(attID)
+	if attID == "" || strings.ContainsAny(attID, "/\\.") {
+		return nil, false
+	}
+	var kind, target string
+	err := s.store.ReadDB().QueryRow(`SELECT kind, target FROM todo_attachments WHERE id = ?`, attID).Scan(&kind, &target)
+	if err != nil || kind == "url" {
+		return nil, false
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	return data, true
+}
+
 // handleServeAttachment serves ONLY registered image/file attachments by database ID
 // (strictly preventing arbitrary filesystem path reads).
 func (s *Service) handleServeAttachment(w http.ResponseWriter, r *http.Request) {
@@ -503,7 +572,7 @@ func (s *Service) handleServeAttachment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var kind, target string
-	err := s.store.DB().QueryRow(`SELECT kind, target FROM todo_attachments WHERE id = ?`, attID).Scan(&kind, &target)
+	err := s.store.ReadDB().QueryRow(`SELECT kind, target FROM todo_attachments WHERE id = ?`, attID).Scan(&kind, &target)
 	if err != nil || kind == "url" {
 		http.NotFound(w, r)
 		return

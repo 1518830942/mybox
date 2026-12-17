@@ -48,9 +48,11 @@ type AppItem struct {
 }
 
 type cachedApp struct {
-	raw     InstalledApp
-	indexed pinyin.IndexedText
-	iconKey string
+	raw         InstalledApp
+	indexed     pinyin.IndexedText
+	baseIndexed pinyin.IndexedText
+	charMask    uint32
+	iconKey     string
 }
 
 type usageStats struct {
@@ -66,6 +68,7 @@ type Service struct {
 	provider  Provider
 	onLaunch  func()
 	apps      []cachedApp
+	byPath    map[string]int
 	usage     map[string]usageStats
 	refreshed bool
 }
@@ -102,28 +105,45 @@ func (s *Service) Refresh() (int, error) {
 	}
 
 	built := make([]cachedApp, 0, len(rawApps))
-	seen := make(map[string]struct{}, len(rawApps))
+	byPath := make(map[string]int, len(rawApps))
 	for _, a := range rawApps {
 		if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Path) == "" {
 			continue
 		}
-		if _, dup := seen[a.Path]; dup {
+		if _, dup := byPath[a.Path]; dup {
 			continue
 		}
-		seen[a.Path] = struct{}{}
 		sum := sha1.Sum([]byte(a.Path))
+		idx := pinyin.Build(a.Name)
+		baseIdx := pinyin.Build(filepath.Base(a.Path))
+		mask := computeAppMask(&idx) | computeAppMask(&baseIdx)
+		byPath[a.Path] = len(built)
 		built = append(built, cachedApp{
-			raw:     a,
-			indexed: pinyin.Build(a.Name),
-			iconKey: hex.EncodeToString(sum[:8]),
+			raw:         a,
+			indexed:     idx,
+			baseIndexed: baseIdx,
+			charMask:    mask,
+			iconKey:     hex.EncodeToString(sum[:8]),
 		})
 	}
 
 	s.mu.Lock()
 	s.apps = built
+	s.byPath = byPath
 	s.refreshed = true
 	s.mu.Unlock()
 	return len(built), nil
+}
+
+func computeAppMask(it *pinyin.IndexedText) uint32 {
+	m := pinyin.CharMask(it.Lower) | pinyin.CharMask(it.PinyinFull) | pinyin.CharMask(it.PinyinAbbr)
+	for _, a := range it.AltFulls {
+		m |= pinyin.CharMask(a)
+	}
+	for _, a := range it.AltAbbrs {
+		m |= pinyin.CharMask(a)
+	}
+	return m
 }
 
 // Search matches installed apps by English/Chinese name, full pinyin, initials, and fuzzy subsequence.
@@ -140,35 +160,31 @@ func (s *Service) Search(query string, limit int) ([]AppItem, error) {
 		}
 	}
 
-	s.mu.RLock()
-	snapshot := slices.Clone(s.apps)
-	usageSnap := make(map[string]usageStats, len(s.usage))
-	for k, v := range s.usage {
-		usageSnap[k] = v
-	}
-	s.mu.RUnlock()
+	qLower, qCompact := pinyin.NormalizeQuery(query)
+	qMask := pinyin.CharMask(qCompact)
 
-	q := strings.TrimSpace(query)
 	type scored struct {
-		app   cachedApp
+		idx   int
 		usage usageStats
 		score int
 	}
 
-	matches := make([]scored, 0, len(snapshot))
-	for _, a := range snapshot {
-		u := usageSnap[a.raw.Path]
-		if q == "" {
-			// Empty query shows MRU / most-used apps first, then alphabetical.
+	s.mu.RLock()
+	matches := make([]scored, 0, min(len(s.apps), limit))
+	for i := range s.apps {
+		a := &s.apps[i]
+		u := s.usage[a.raw.Path]
+		if qLower == "" {
 			freqBoost := int(math.Log2(float64(u.launchCount)+1) * 100)
-			matches = append(matches, scored{app: a, usage: u, score: 1 + freqBoost})
+			matches = append(matches, scored{idx: i, usage: u, score: 1 + freqBoost})
 			continue
 		}
-		base := pinyin.MatchScore(a.indexed, q)
+		if qMask != 0 && (a.charMask&qMask) != qMask {
+			continue
+		}
+		base := pinyin.MatchScoreNormalized(&a.indexed, qLower, qCompact)
 		if base == 0 {
-			// Also allow matching on bundle/app ID or filename stem.
-			alt := pinyin.Build(filepath.Base(a.raw.Path))
-			base = pinyin.MatchScore(alt, q)
+			base = pinyin.MatchScoreNormalized(&a.baseIndexed, qLower, qCompact)
 			if base > 0 {
 				base = base * 7 / 10
 			}
@@ -178,7 +194,7 @@ func (s *Service) Search(query string, limit int) ([]AppItem, error) {
 		}
 		freqBoost := int(math.Log2(float64(u.launchCount)+1) * 28)
 		matches = append(matches, scored{
-			app:   a,
+			idx:   i,
 			usage: u,
 			score: base + freqBoost,
 		})
@@ -197,29 +213,84 @@ func (s *Service) Search(query string, limit int) ([]AppItem, error) {
 			}
 			return 1
 		}
-		return strings.Compare(a.app.indexed.Lower, b.app.indexed.Lower)
+		return strings.Compare(s.apps[a.idx].indexed.Lower, s.apps[b.idx].indexed.Lower)
 	})
 
 	if len(matches) > limit {
 		matches = matches[:limit]
 	}
 
-	res := make([]AppItem, 0, len(matches))
-	for _, m := range matches {
-		iconURL := s.resolveIconURL(m.app)
-		res = append(res, AppItem{
-			Name:        m.app.raw.Name,
-			ID:          m.app.raw.ID,
-			Path:        m.app.raw.Path,
-			PinyinFull:  m.app.indexed.PinyinFull,
-			PinyinAbbr:  m.app.indexed.PinyinAbbr,
+	topApps := make([]cachedApp, len(matches))
+	for i, m := range matches {
+		topApps[i] = s.apps[m.idx]
+	}
+	s.mu.RUnlock()
+
+	res := make([]AppItem, len(matches))
+	for i, m := range matches {
+		a := &topApps[i]
+		iconURL := s.resolveIconURL(*a)
+		res[i] = AppItem{
+			Name:        a.raw.Name,
+			ID:          a.raw.ID,
+			Path:        a.raw.Path,
+			PinyinFull:  a.indexed.PinyinFull,
+			PinyinAbbr:  a.indexed.PinyinAbbr,
 			IconURL:     iconURL,
 			LaunchCount: m.usage.launchCount,
 			LastUsedAt:  m.usage.lastUsedAt,
 			Score:       m.score,
-		})
+		}
 	}
 	return res, nil
+}
+
+// IconBytes returns raw PNG bytes for an app directly from memory (extracting once on cache miss),
+// allowing Native UI to decode app icons without loopback HTTP round-trips.
+func (s *Service) IconBytes(appPath string) ([]byte, bool) {
+	if s.media == nil || s.provider == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	idx, ok := s.byPath[appPath]
+	var a cachedApp
+	if ok && idx < len(s.apps) {
+		a = s.apps[idx]
+	}
+	s.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if data, cached := s.media.IconBytes(a.iconKey); cached && len(data) > 0 {
+		return data, true
+	}
+	pngBytes, err := s.provider.IconPNG(a.raw.Path, 64)
+	if err != nil || len(pngBytes) == 0 {
+		return nil, false
+	}
+	s.media.RegisterIcon(a.iconKey, pngBytes)
+	return pngBytes, true
+}
+
+// IconBytesByURL serves raw icon PNG bytes straight from memory when given a loopback /icons/<key>.png URL.
+func (s *Service) IconBytesByURL(imgURL string) ([]byte, bool) {
+	if s.media == nil {
+		return nil, false
+	}
+	const marker = "/icons/"
+	pos := strings.Index(imgURL, marker)
+	if pos < 0 {
+		return nil, false
+	}
+	rest := imgURL[pos+len(marker):]
+	if q := strings.IndexByte(rest, '?'); q >= 0 {
+		rest = rest[:q]
+	}
+	key := strings.TrimSuffix(rest, ".png")
+	if key == "" {
+		return nil, false
+	}
+	return s.media.IconBytes(key)
 }
 
 // Launch starts the application identified by appPath and records MRU frequency.
@@ -277,7 +348,7 @@ func (s *Service) resolveIconURL(a cachedApp) string {
 }
 
 func (s *Service) loadUsage() error {
-	rows, err := s.store.DB().Query(`SELECT app_path, launch_count, last_used_at FROM app_usage`)
+	rows, err := s.store.ReadDB().Query(`SELECT app_path, launch_count, last_used_at FROM app_usage`)
 	if err != nil {
 		return err
 	}
