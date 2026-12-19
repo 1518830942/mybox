@@ -12,7 +12,7 @@ func TestOpenAndMigrateIdempotent(t *testing.T) {
 		t.Fatalf("first Open failed: %v", err)
 	}
 	tables := []string{
-		"settings", "file_index", "app_usage",
+		"settings", "file_index", "app_usage", "app_prefix_latch",
 		"vault_projects", "vault_docs", "vault_versions",
 		"todos", "todo_attachments", "favorites",
 		"plugins_state", "plugin_kv", "schema_migrations",
@@ -39,7 +39,7 @@ func TestOpenAndMigrateIdempotent(t *testing.T) {
 	if err := s2.DB().QueryRow(`SELECT COUNT(1) FROM schema_migrations`).Scan(&migrationsCount); err != nil {
 		t.Fatalf("query migrations: %v", err)
 	}
-	if migrationsCount != 1 {
-		t.Fatalf("expected 1 applied migration, got %d", migrationsCount)
+	if migrationsCount != 2 {
+		t.Fatalf("expected 2 applied migrations, got %d", migrationsCount)
 	}
 }

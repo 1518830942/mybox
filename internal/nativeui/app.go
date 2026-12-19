@@ -1,6 +1,7 @@
 package nativeui
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/local/mybox/internal/netutil"
@@ -34,7 +36,7 @@ type Services struct {
 	Updater   *updater.Service
 }
 
-// App owns reactive signals and renders the entire MyBox Native UI (zero WebView).
+// App owns reactive signals and renders the entire MyBox v3 Native UI (zero WebView).
 type App struct {
 	svc Services
 
@@ -51,9 +53,42 @@ type App struct {
 	pinned          *ui.Signal[bool]
 	themeMode       *ui.Signal[string] // "system" | "light" | "dark"
 	dragOver        *ui.Signal[bool]
-	droppedPaths    *ui.Signal[[]string]
 	runningPluginID *ui.Signal[string]
-	bannerNotice    *ui.Signal[string]
+	searchInputEl   *ui.TextInputElement
+
+	// Super Input v3 context chips, non-intrusive clipboard suggestion & raw-paste undo
+	chips             *ui.Signal[[]ContextChip]
+	armedChipID       *ui.Signal[string]
+	clipSuggestion    *ui.Signal[*todo.ClipboardSnapshot]
+	dismissedClipFP   string
+	lastRawPaste      string
+	lastRawPasteChip  string
+	rawPasteRequested bool
+
+	// Unified Action Panel (Tab / Cmd+K) & Tier-2 300ms confirm guard
+	actionOpen      *ui.Signal[bool]
+	actionQuery     *ui.Signal[string]
+	actionIdx       *ui.Signal[int]
+	actionConfirmID *ui.Signal[string]
+	confirmGuard    ConfirmGuard
+
+	// Tier-1 True Undo (Cmd+Z)
+	undoMu   sync.Mutex
+	lastUndo *UndoRecord
+
+	// Bottom Status Island & Concurrency Guards
+	islandMu         sync.Mutex
+	receiptText      *ui.Signal[string]
+	receiptAt        time.Time
+	islandError      *ui.Signal[string]
+	musicPausedAt    time.Time
+	indexDoneAt      time.Time
+	islandTick       *ui.Signal[int]
+	navFreeze        NavFreezeGuard
+	navFreezePending *ui.Signal[int]
+	spinDelay        SpinDelayGuard
+	pluginBusySeq    uint64
+	autoReset        AutoResetTracker
 
 	// Apps & command palette
 	appItems        *ui.Signal[[]apps.AppItem]
@@ -86,8 +121,6 @@ type App struct {
 	todoSummary      *ui.Signal[todo.Summary]
 	todoTitleInput   *ui.Signal[string]
 	todoNoteInput    *ui.Signal[string]
-	todoAttachOpen   *ui.Signal[bool]
-	todoAttachTarget *ui.Signal[string]
 	todoAttachTodoID *ui.Signal[string]
 	todoAttachInput  *ui.Signal[string]
 	lightboxOpen     *ui.Signal[bool]
@@ -110,16 +143,18 @@ type App struct {
 	pluginSearchInput  *ui.Signal[string]
 	pluginEditorInput  *ui.Signal[string]
 	pluginBusy         *ui.Signal[bool]
+	pluginShowBusy     *ui.Signal[bool]
 	floatingList       *ui.Signal[[]plugins.FloatingWindowState]
 	musicState         *ui.Signal[plugins.MusicState]
 
 	// Settings & In-App Updater
-	settingsView     *ui.Signal[settings.View]
-	shortcutInput    *ui.Signal[string]
-	hideOnBlurSig    *ui.Signal[bool]
-	themeIdxSig      *ui.Signal[int]
-	updateState      *ui.Signal[updater.State]
-	updateBannerHide *ui.Signal[bool]
+	settingsView      *ui.Signal[settings.View]
+	shortcutInput     *ui.Signal[string]
+	hideOnBlurSig     *ui.Signal[bool]
+	compactModeSig    *ui.Signal[bool]
+	clipboardAwareSig *ui.Signal[bool]
+	autoResetSecSig   *ui.Signal[int]
+	updateState       *ui.Signal[updater.State]
 
 	// Image decoding cache with per-URL reactive signals & direct memory/disk bypass (zero local HTTP).
 	imgMu    sync.RWMutex
@@ -143,12 +178,6 @@ func New(svc Services) *App {
 	if theme == "" {
 		theme = "system"
 	}
-	themeIdx := 0
-	if theme == "light" {
-		themeIdx = 1
-	} else if theme == "dark" {
-		themeIdx = 2
-	}
 
 	a := &App{
 		svc:                svc,
@@ -158,9 +187,18 @@ func New(svc Services) *App {
 		pinned:             ui.NewSignal(false),
 		themeMode:          ui.NewSignal(theme),
 		dragOver:           ui.NewSignal(false),
-		droppedPaths:       ui.NewSignalFunc([]string(nil), nil),
 		runningPluginID:    ui.NewSignal(""),
-		bannerNotice:       ui.NewSignal(""),
+		chips:              ui.NewSignalFunc([]ContextChip(nil), nil),
+		armedChipID:        ui.NewSignal(""),
+		clipSuggestion:     ui.NewSignalFunc[*todo.ClipboardSnapshot](nil, nil),
+		actionOpen:         ui.NewSignal(false),
+		actionQuery:        ui.NewSignal(""),
+		actionIdx:          ui.NewSignal(0),
+		actionConfirmID:    ui.NewSignal(""),
+		receiptText:        ui.NewSignal(""),
+		islandError:        ui.NewSignal(""),
+		islandTick:         ui.NewSignal(0),
+		navFreezePending:   ui.NewSignal(0),
 		appItems:           ui.NewSignalFunc([]apps.AppItem(nil), nil),
 		matchedCommands:    ui.NewSignalFunc([]plugins.CommandMatch(nil), nil),
 		fileKind:           ui.NewSignal("all"),
@@ -185,8 +223,6 @@ func New(svc Services) *App {
 		todoSummary:        ui.NewSignalFunc(todo.Summary{}, nil),
 		todoTitleInput:     ui.NewSignal(""),
 		todoNoteInput:      ui.NewSignal(""),
-		todoAttachOpen:     ui.NewSignal(false),
-		todoAttachTarget:   ui.NewSignal(""),
 		todoAttachTodoID:   ui.NewSignal(""),
 		todoAttachInput:    ui.NewSignal(""),
 		lightboxOpen:       ui.NewSignal(false),
@@ -205,14 +241,16 @@ func New(svc Services) *App {
 		pluginSearchInput:  ui.NewSignal(""),
 		pluginEditorInput:  ui.NewSignal(""),
 		pluginBusy:         ui.NewSignal(false),
+		pluginShowBusy:     ui.NewSignal(false),
 		floatingList:       ui.NewSignalFunc([]plugins.FloatingWindowState(nil), nil),
 		musicState:         ui.NewSignalFunc(plugins.MusicState{Index: -1}, nil),
 		settingsView:       ui.NewSignalFunc(cfgView, nil),
 		shortcutInput:      ui.NewSignal(cfgView.Config.Shortcut),
 		hideOnBlurSig:      ui.NewSignal(cfgView.Config.HideOnBlur),
-		themeIdxSig:        ui.NewSignal(themeIdx),
+		compactModeSig:     ui.NewSignal(cfgView.Config.CompactMode),
+		clipboardAwareSig:  ui.NewSignal(cfgView.Config.ClipboardAware),
+		autoResetSecSig:    ui.NewSignal(cfgView.Config.AutoResetSeconds),
 		updateState:        ui.NewSignalFunc(initialUpdateState(svc.Updater), nil),
-		updateBannerHide:   ui.NewSignal(false),
 		imgCache:           make(map[string]*imgCacheEntry),
 		imgHTTP:            netutil.DirectClient(8 * time.Second),
 	}
@@ -231,6 +269,18 @@ func New(svc Services) *App {
 			},
 			func(st plugins.MusicState, _ bool) {
 				a.postUI(func() {
+					prev := a.musicState.Peek()
+					if prev.Playing && !st.Playing {
+						now := time.Now()
+						a.islandMu.Lock()
+						a.musicPausedAt = now
+						a.islandMu.Unlock()
+						a.scheduleIslandBump(IslandMusicPauseYield + 100*time.Millisecond)
+					} else if st.Playing {
+						a.islandMu.Lock()
+						a.musicPausedAt = time.Time{}
+						a.islandMu.Unlock()
+					}
 					a.musicState.Set(st)
 				})
 			},
@@ -251,9 +301,6 @@ func New(svc Services) *App {
 		svc.Updater.SetOnChange(func(st updater.State) {
 			a.postUI(func() {
 				a.updateState.Set(st)
-				if st.Status == updater.StatusAvailable || st.Status == updater.StatusInstalled {
-					a.updateBannerHide.Set(false)
-				}
 				if st.RolledBackFrom != "" && st.Message != "" {
 					a.toast(st.Message, true)
 				}
@@ -279,7 +326,6 @@ func initialUpdateState(u *updater.Service) updater.State {
 // OpenUpdateCheck switches to Settings and triggers an in-app update check (used by tray menu).
 func (a *App) OpenUpdateCheck() {
 	a.postUI(func() {
-		a.updateBannerHide.Set(false)
 		a.switchTab("settings")
 		if a.svc.Updater != nil {
 			a.svc.Updater.CheckAsync()
@@ -293,15 +339,89 @@ func (a *App) SetWindowHooks(onHide func(), onSetPinned func(bool)) {
 	a.onSetPinned = onSetPinned
 }
 
-// ReceiveDroppedFiles accepts real OS file paths dropped onto the desktop window.
+// OnWindowShow runs when the desktop launcher panel becomes visible:
+// applies Raycast-style 60s Pop-to-Root and non-intrusive privacy-guarded clipboard peek.
+func (a *App) OnWindowShow() {
+	a.postUI(func() {
+		resetSec := a.autoResetSecSig.Peek()
+		if a.autoReset.CheckOnShow(time.Now(), resetSec) {
+			a.popToRoot()
+		}
+		a.checkClipboardOnShow()
+	})
+}
+
+// OnWindowHide records blur/hide timestamp for Auto-Reset Pop-to-Root.
+func (a *App) OnWindowHide() {
+	a.postUI(func() {
+		a.autoReset.MarkHidden(time.Now())
+		a.closeActionPanel()
+	})
+}
+
+// checkClipboardOnShow inspects the OS clipboard non-intrusively without overwriting user typing.
+func (a *App) checkClipboardOnShow() {
+	if a.svc.Todo == nil || !a.clipboardAwareSig.Peek() {
+		return
+	}
+	snap := a.svc.Todo.PeekClipboard()
+	if snap.Concealed || snap.Kind == "empty" || snap.Fingerprint == "" {
+		return
+	}
+	if snap.Fingerprint == a.dismissedClipFP {
+		return
+	}
+	// Only show gentle suggestion for actionable clipboard content (files, image, share copy, URL).
+	if snap.Kind == "text" {
+		return
+	}
+	cp := snap
+	a.clipSuggestion.Set(&cp)
+}
+
+// acceptClipboardSuggestion promotes the gentle clipboard suggestion into an explicit ContextChip.
+func (a *App) acceptClipboardSuggestion() {
+	snap := a.clipSuggestion.Peek()
+	if snap == nil {
+		return
+	}
+	a.dismissedClipFP = snap.Fingerprint
+	a.clipSuggestion.Set(nil)
+	switch snap.Kind {
+	case "files":
+		for _, p := range snap.Files {
+			a.addContextChip(MakeFileChip(p))
+		}
+	case "image":
+		a.addContextChip(MakeImageChip(snap.Label, snap.ImagePNG))
+	case "share":
+		a.addContextChip(MakeShareChip(snap.Text))
+	case "url":
+		a.addContextChip(MakeURLChip(snap.Text))
+	}
+	a.selectedIdx.Set(0)
+}
+
+func (a *App) dismissClipboardSuggestion() {
+	if snap := a.clipSuggestion.Peek(); snap != nil {
+		a.dismissedClipFP = snap.Fingerprint
+	}
+	a.clipSuggestion.Set(nil)
+}
+
+// ReceiveDroppedFiles accepts real OS file paths dropped onto the desktop window,
+// turning them directly into Super Input Context Chips with zero-modal smart intents.
 func (a *App) ReceiveDroppedFiles(paths []string) {
 	if len(paths) == 0 {
 		return
 	}
 	cp := append([]string(nil), paths...)
 	a.postUI(func() {
-		a.droppedPaths.Set(cp)
-		a.toast(fmt.Sprintf("已拖入 %d 个本地文件，可直接归档或加入待办", len(cp)), false)
+		for _, p := range cp {
+			a.addContextChip(MakeFileChip(p))
+		}
+		a.selectedIdx.Set(0)
+		a.showReceipt(fmt.Sprintf("已载入 %d 个文件 · 按 ↵ 直接执行", len(cp)))
 	})
 }
 
@@ -316,6 +436,80 @@ func (a *App) RefreshAll() {
 	a.refreshSettings()
 }
 
+// RefreshAllAsync marshals a full refresh onto the MyGo UI thread (safe from background goroutines).
+func (a *App) RefreshAllAsync() {
+	a.postUI(func() {
+		a.RefreshAll()
+	})
+}
+
+func (a *App) hasUIContext() bool {
+	a.ctxMu.RLock()
+	has := a.uiCtx != nil
+	a.ctxMu.RUnlock()
+	return has
+}
+
+func (a *App) scheduleIslandBump(after time.Duration) {
+	if !a.hasUIContext() {
+		return
+	}
+	go func() {
+		time.Sleep(after)
+		a.postUI(func() {
+			a.islandTick.Set(a.islandTick.Peek() + 1)
+		})
+	}()
+}
+
+// beginPluginBusy starts a SpinDelayGuard-backed loading indicator so fast (<200ms) plugin calls never flicker.
+func (a *App) beginPluginBusy() uint64 {
+	a.pluginBusy.Set(true)
+	a.pluginBusySeq++
+	seq := a.pluginBusySeq
+	now := time.Now()
+	a.spinDelay.Start(now)
+	if a.spinDelay.ShouldShow(now) {
+		a.pluginShowBusy.Set(true)
+	} else if a.hasUIContext() {
+		go func(mySeq uint64) {
+			time.Sleep(SpinDelayThreshold + 10*time.Millisecond)
+			a.postUI(func() {
+				if a.pluginBusySeq == mySeq && a.spinDelay.ShouldShow(time.Now()) {
+					a.pluginShowBusy.Set(true)
+				}
+			})
+		}(seq)
+	}
+	return seq
+}
+
+// endPluginBusy completes a plugin async call, holding the visible indicator for at least 300ms once shown.
+func (a *App) endPluginBusy(seq uint64) {
+	if seq != a.pluginBusySeq {
+		return
+	}
+	a.pluginBusy.Set(false)
+	now := time.Now()
+	a.spinDelay.Finish(now)
+	if !a.spinDelay.ShouldShow(now) {
+		a.pluginShowBusy.Set(false)
+		return
+	}
+	if a.hasUIContext() {
+		go func(mySeq uint64) {
+			time.Sleep(SpinMinDuration + 20*time.Millisecond)
+			a.postUI(func() {
+				if a.pluginBusySeq == mySeq && !a.spinDelay.ShouldShow(time.Now()) {
+					a.pluginShowBusy.Set(false)
+				}
+			})
+		}(seq)
+	} else {
+		a.pluginShowBusy.Set(false)
+	}
+}
+
 func (a *App) postUI(fn func()) {
 	a.ctxMu.RLock()
 	ctx := a.uiCtx
@@ -328,22 +522,140 @@ func (a *App) postUI(fn func()) {
 }
 
 func (a *App) toast(msg string, isErr bool) {
-	a.bannerNotice.Set(msg)
+	if isErr {
+		a.islandError.Set(msg)
+	}
 	a.ctxMu.RLock()
 	ctx := a.uiCtx
 	a.ctxMu.RUnlock()
 	if ctx != nil {
-		kind := ""
-		if isErr {
-			kind = "error"
-		}
-		ctx.AddToast(ui.Toast{
+		t := ui.Toast{
 			ID:      "mybox-status",
 			Title:   msg,
-			Type:    kind,
-			Timeout: 2600 * time.Millisecond,
+			Timeout: 3800 * time.Millisecond,
+		}
+		if isErr {
+			t.Type = "error"
+			t.Timeout = -1 // Errors do not auto-dismiss prematurely (WCAG / NN/g)
+			t.Action = "关闭"
+			t.OnAction = func() {
+				a.islandError.Set("")
+			}
+		}
+		ctx.AddToast(t)
+	}
+}
+
+// showReceipt displays a calm 1.8s purple check receipt pill in the bottom Status Island.
+func (a *App) showReceipt(msg string) {
+	a.islandError.Set("")
+	a.ctxMu.RLock()
+	ctx := a.uiCtx
+	a.ctxMu.RUnlock()
+	if ctx != nil {
+		ctx.CloseToast("mybox-status")
+	}
+
+	now := time.Now()
+	a.islandMu.Lock()
+	a.receiptAt = now
+	a.islandMu.Unlock()
+	a.receiptText.Set(msg)
+	a.islandTick.Set(a.islandTick.Peek() + 1)
+
+	if ctx != nil {
+		capturedAt := now
+		go func() {
+			time.Sleep(IslandReceiptDuration + 80*time.Millisecond)
+			a.postUI(func() {
+				a.islandMu.Lock()
+				same := a.receiptAt.Equal(capturedAt)
+				a.islandMu.Unlock()
+				if same {
+					a.receiptText.Set("")
+					a.islandTick.Set(a.islandTick.Peek() + 1)
+				}
+			})
+		}()
+	}
+}
+
+// pushUndo registers a Tier-1 True Undo record and shows a 7s actionable Undo Toast.
+func (a *App) pushUndo(rec UndoRecord) {
+	// Clear any older URL raw-paste revert so Cmd+Z undoes this latest destructive action.
+	a.lastRawPaste = ""
+	a.lastRawPasteChip = ""
+
+	a.undoMu.Lock()
+	cp := rec
+	a.lastUndo = &cp
+	a.undoMu.Unlock()
+
+	a.showReceipt("✓ " + rec.Label)
+	a.ctxMu.RLock()
+	ctx := a.uiCtx
+	a.ctxMu.RUnlock()
+	if ctx != nil {
+		ctx.AddToast(ui.Toast{
+			ID:      "mybox-undo",
+			Title:   rec.Label,
+			Timeout: 7 * time.Second,
+			Action:  "撤销 ⌘Z",
+			OnAction: func() {
+				a.performUndo()
+			},
 		})
 	}
+}
+
+func (a *App) hasAppUndo() bool {
+	if a.lastRawPaste != "" && a.lastRawPasteChip != "" {
+		return true
+	}
+	a.undoMu.Lock()
+	rec := a.lastUndo
+	a.undoMu.Unlock()
+	return rec != nil && rec.CanRestore()
+}
+
+// performUndo restores the last Tier-1 UndoRecord (or reverts an auto-chipped URL paste back to raw text).
+func (a *App) performUndo() {
+	if a.lastRawPaste != "" && a.lastRawPasteChip != "" {
+		raw := a.lastRawPaste
+		chipID := a.lastRawPasteChip
+		a.lastRawPaste = ""
+		a.lastRawPasteChip = ""
+		a.removeContextChip(chipID)
+		a.query.Set(raw)
+		a.showReceipt("已还原为纯文本")
+		return
+	}
+
+	a.undoMu.Lock()
+	rec := a.lastUndo
+	a.lastUndo = nil
+	a.undoMu.Unlock()
+	if rec == nil || !rec.CanRestore() {
+		return
+	}
+	if err := rec.Restore(); err != nil {
+		a.toast("撤销失败："+err.Error(), true)
+		return
+	}
+	a.refreshTodo()
+	a.refreshFavorites()
+	a.showReceipt("已撤销：" + rec.Label)
+}
+
+func (a *App) copyTextWithReceipt(text, label string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	mygo.Clipboard.WriteText(text)
+	if label == "" {
+		label = "已复制到剪贴板"
+	}
+	a.showReceipt(label)
 }
 
 func (a *App) applyThemeToCtx(mode string) {
@@ -355,11 +667,11 @@ func (a *App) applyThemeToCtx(mode string) {
 	}
 	switch mode {
 	case "light":
-		ctx.SetTheme(ui.LightTheme())
+		ctx.SetTheme(MyBoxLightTheme())
 	case "dark":
-		ctx.SetTheme(ui.DarkTheme())
+		ctx.SetTheme(MyBoxDarkTheme())
 	default:
-		ctx.SetThemes(ui.LightTheme(), ui.DarkTheme())
+		ctx.SetThemes(MyBoxLightTheme(), MyBoxDarkTheme())
 	}
 }
 
@@ -381,9 +693,8 @@ func (a *App) cycleTheme() {
 	a.setTheme(next, nextIdx)
 }
 
-func (a *App) setTheme(mode string, idx int) {
+func (a *App) setTheme(mode string, _ int) {
 	a.themeMode.Set(mode)
-	a.themeIdxSig.Set(idx)
 	a.applyThemeToCtx(mode)
 	if a.svc.Settings != nil {
 		if view, err := a.svc.Settings.UpdateTheme(mode); err == nil {
@@ -399,13 +710,32 @@ func (a *App) togglePinned() {
 		a.onSetPinned(next)
 	}
 	if next {
-		a.toast("已固定窗口，失焦时不会自动隐藏", false)
+		a.showReceipt("窗口已固定")
 	} else {
-		a.toast("已取消固定", false)
+		a.showReceipt("已取消固定")
 	}
 }
 
+// popToRoot immediately resets all overlays, plugin sessions, chips, and query back to root Apps.
+func (a *App) popToRoot() {
+	a.closeActionPanel()
+	a.lightboxOpen.Set(false)
+	a.fileRootsOpen.Set(false)
+	a.vaultAddOpen.Set(false)
+	a.vaultFileInOpen.Set(false)
+	a.favImportOpen.Set(false)
+	a.pluginInstallOpen.Set(false)
+	a.todoAttachTodoID.Set("")
+	a.runningPluginID.Set("")
+	a.clearContextChips()
+	a.query.Set("")
+	a.tab.Set("apps")
+	a.selectedIdx.Set(0)
+	a.refreshApps()
+}
+
 func (a *App) switchTab(t string) {
+	a.closeActionPanel()
 	a.runningPluginID.Set("")
 	a.tab.Set(t)
 	a.selectedIdx.Set(0)
@@ -427,12 +757,286 @@ func (a *App) switchTab(t string) {
 	}
 }
 
-func (a *App) handleQueryChanged() {
-	raw := a.query.Peek()
-	lower := strings.ToLower(raw)
+// ==================== Super Input Context Chips ====================
 
-	// uTools-style quick prefixes from Apps mode
-	if a.tab.Peek() == "apps" && a.runningPluginID.Peek() == "" {
+func (a *App) addContextChip(ch ContextChip) {
+	cur := append([]ContextChip(nil), a.chips.Peek()...)
+	cl := ChipList{Items: cur, ArmedID: a.armedChipID.Peek()}
+	// Also deduplicate same kind + non-empty target (e.g. duplicate file drops).
+	for _, existing := range cl.Items {
+		if existing.Kind == ch.Kind && ch.Target != "" && existing.Target == ch.Target &&
+			ch.Kind != "mode" && ch.Kind != "plugin" && ch.Kind != "project" {
+			return
+		}
+	}
+	cl.Add(ch)
+	a.chips.Set(cl.Items)
+	a.armedChipID.Set(cl.ArmedID)
+}
+
+func (a *App) removeContextChip(id string) {
+	cur := a.chips.Peek()
+	next := make([]ContextChip, 0, len(cur))
+	for _, ch := range cur {
+		if ch.ID != id {
+			next = append(next, ch)
+		}
+	}
+	a.chips.Set(next)
+	if a.armedChipID.Peek() == id {
+		a.armedChipID.Set("")
+	}
+	if a.lastRawPasteChip == id {
+		a.lastRawPaste = ""
+		a.lastRawPasteChip = ""
+	}
+	a.selectedIdx.Set(0)
+}
+
+func (a *App) clearContextChips() {
+	a.chips.Set(nil)
+	a.armedChipID.Set("")
+	a.lastRawPaste = ""
+	a.lastRawPasteChip = ""
+}
+
+// handleChipBackspace implements Two-Step Backspace on context chips.
+func (a *App) handleChipBackspace() bool {
+	cur := a.chips.Peek()
+	if len(cur) == 0 {
+		return false
+	}
+	nextChips, nextArmed, removed := StepBackspaceOnChips(cur, a.armedChipID.Peek())
+	a.chips.Set(nextChips)
+	a.armedChipID.Set(nextArmed)
+	if removed != nil {
+		if a.lastRawPasteChip == removed.ID {
+			a.lastRawPaste = ""
+			a.lastRawPasteChip = ""
+		}
+		a.selectedIdx.Set(0)
+	}
+	return true
+}
+
+func (a *App) unarmChip() {
+	if a.armedChipID.Peek() != "" {
+		a.armedChipID.Set(UnarmOnTyping(a.armedChipID.Peek()))
+	}
+}
+
+func (a *App) currentTrigger() InputTrigger {
+	if a.runningPluginID.Peek() != "" {
+		return InputTrigger{Kind: TriggerNone}
+	}
+	return ParseInputTrigger(a.query.Peek())
+}
+
+func (a *App) currentSmartIntents() []SmartIntent {
+	chips := a.chips.Peek()
+	if len(chips) == 0 {
+		return nil
+	}
+	var suggestFn func(projectID, sourcePath string) (vault.VersionSuggestion, error)
+	if a.svc.Vault != nil {
+		suggestFn = a.svc.Vault.SuggestVersion
+	}
+	return BuildSmartIntents(chips, a.query.Peek(), a.vaultProjects.Peek(), suggestFn)
+}
+
+func (a *App) executeSlashCommand(cmd SlashCommand) {
+	trig := ParseInputTrigger(a.query.Peek())
+	rest := strings.TrimSpace(trig.PrefixBefore)
+	a.query.Set(rest)
+	a.selectedIdx.Set(0)
+	if cmd.TargetTab == "settings:update" {
+		a.OpenUpdateCheck()
+		return
+	}
+	a.switchTab(cmd.TargetTab)
+}
+
+func (a *App) applyAtTarget(target AtTarget) {
+	trig := ParseInputTrigger(a.query.Peek())
+	a.query.Set(strings.TrimSpace(trig.PrefixBefore))
+	switch target.Kind {
+	case "plugin":
+		for _, p := range a.pluginList.Peek() {
+			if p.Manifest.ID == target.PluginID {
+				a.addContextChip(MakePluginChip(p, target.FeatureCode))
+				break
+			}
+		}
+	case "project":
+		for _, pr := range a.vaultProjects.Peek() {
+			if pr.ID == target.ProjectID {
+				a.addContextChip(MakeProjectChip(pr))
+				a.vaultSelectedProj.Set(pr.ID)
+				break
+			}
+		}
+	}
+	a.selectedIdx.Set(0)
+}
+
+func (a *App) executeSmartIntent(intent SmartIntent) {
+	switch intent.Kind {
+	case "plugin_run":
+		a.clearContextChips()
+		a.query.Set("")
+		a.openPlugin(intent.PluginID, intent.FeatureCode, intent.Payload)
+	case "vault_open":
+		if intent.ProjectID != "" {
+			a.vaultSelectedProj.Set(intent.ProjectID)
+		}
+		a.clearContextChips()
+		a.query.Set(strings.TrimSpace(intent.Payload))
+		a.switchTab("vault")
+		a.showReceipt("已进入项目归档")
+	case "vault_archive":
+		if a.svc.Vault == nil {
+			a.toast("归档服务未就绪", true)
+			return
+		}
+		if intent.ProjectID == "" {
+			a.vaultSourceInput.Set(intent.SourcePath)
+			a.vaultFileInOpen.Set(true)
+			a.clearContextChips()
+			a.switchTab("vault")
+			a.toast("请先添加一个目标部门项目", true)
+			return
+		}
+		if len(intent.Files) > 1 {
+			archived := 0
+			var lastErr error
+			for _, fp := range intent.Files {
+				docName, _, verLabel := resolveArchiveSuggestion(intent.ProjectID, fp, a.svc.Vault.SuggestVersion)
+				if _, err := a.svc.Vault.FileIn(vault.FileInRequest{
+					SourcePath:   fp,
+					ProjectID:    intent.ProjectID,
+					DocName:      docName,
+					VersionLabel: verLabel,
+					Mode:         "copy",
+					Note:         intent.Note,
+				}); err != nil {
+					lastErr = err
+				} else {
+					archived++
+				}
+			}
+			a.clearContextChips()
+			a.query.Set("")
+			a.refreshVault()
+			if archived == 0 && lastErr != nil {
+				a.toast("批量归档失败："+lastErr.Error(), true)
+				return
+			}
+			if lastErr != nil {
+				a.toast(fmt.Sprintf("已归档 %d/%d 个文件（部分失败：%v）", archived, len(intent.Files), lastErr), true)
+				return
+			}
+			a.showReceipt(fmt.Sprintf("已批量归档 %d 个文件", archived))
+			return
+		}
+		doc, err := a.svc.Vault.FileIn(vault.FileInRequest{
+			SourcePath:   intent.SourcePath,
+			ProjectID:    intent.ProjectID,
+			DocName:      intent.DocName,
+			VersionLabel: intent.VersionLabel,
+			Mode:         "copy",
+			Note:         intent.Note,
+		})
+		if err != nil {
+			a.toast("归档失败："+err.Error(), true)
+			return
+		}
+		a.clearContextChips()
+		a.query.Set("")
+		a.refreshVault()
+		a.showReceipt(fmt.Sprintf("已归档 %s_%s", doc.DocName, intent.VersionLabel))
+	case "todo_add":
+		if a.svc.Todo == nil {
+			return
+		}
+		var atts []todo.AttachmentInput
+		for _, f := range intent.Files {
+			atts = append(atts, todo.AttachmentInput{Kind: "file", Target: f, Label: filepath.Base(f)})
+		}
+		if len(intent.ImagePNG) > 0 {
+			atts = append(atts, todo.AttachmentInput{
+				Kind:        "image",
+				ImageBase64: base64.StdEncoding.EncodeToString(intent.ImagePNG),
+				Label:       "剪贴板截图.png",
+			})
+		}
+		if intent.URL != "" {
+			atts = append(atts, todo.AttachmentInput{Kind: "url", Target: intent.URL, Label: intent.URL})
+		}
+		title := strings.TrimSpace(intent.Note)
+		if title == "" {
+			title = intent.Title
+		}
+		if _, err := a.svc.Todo.QuickAdd(todo.QuickAddRequest{
+			Title:       title,
+			SourceType:  "superinput",
+			Attachments: atts,
+		}); err != nil {
+			a.toast("加入待办失败："+err.Error(), true)
+			return
+		}
+		a.clearContextChips()
+		a.query.Set("")
+		a.refreshTodo()
+		a.showReceipt("已收录待办：" + truncateRunes(title, 18))
+	case "fav_import":
+		if a.svc.Favorites == nil {
+			return
+		}
+		raw := intent.Payload
+		if raw == "" {
+			raw = intent.URL
+		}
+		ir, err := a.svc.Favorites.ImportTextOrLinks(raw)
+		if err != nil {
+			a.toast("导入收藏失败："+err.Error(), true)
+			return
+		}
+		a.clearContextChips()
+		a.query.Set("")
+		a.refreshFavorites()
+		a.showReceipt(fmt.Sprintf("已收录 %d 条收藏（去重 %d 条）", ir.Added, ir.Skipped))
+	case "open_url":
+		if a.svc.Favorites != nil && intent.URL != "" {
+			_ = a.svc.Favorites.OpenURL(intent.URL)
+			a.clearContextChips()
+			a.query.Set("")
+		}
+	case "fallback_todo":
+		q := strings.TrimSpace(intent.Payload)
+		if q != "" {
+			a.quickAddTodoItem(q, "", nil)
+			a.query.Set("")
+		}
+	case "fallback_files":
+		q := strings.TrimSpace(intent.Payload)
+		a.query.Set(q)
+		a.switchTab("files")
+	}
+}
+
+// ==================== Query Handling & Paste ====================
+
+func (a *App) handleQueryChanged() {
+	a.unarmChip()
+	raw := a.query.Peek()
+	if strings.TrimSpace(raw) != "" && a.clipSuggestion.Peek() != nil {
+		// Typing immediately dismisses the gentle clipboard suggestion (never hijacks!).
+		a.clipSuggestion.Set(nil)
+	}
+
+	lower := strings.ToLower(raw)
+	// Keep backward-compatible legacy short prefixes from Apps root when no slash/at trigger is active
+	if a.tab.Peek() == "apps" && a.runningPluginID.Peek() == "" && len(a.chips.Peek()) == 0 {
 		switch {
 		case strings.HasPrefix(lower, "f "):
 			a.query.Set(strings.TrimSpace(raw[2:]))
@@ -454,6 +1058,9 @@ func (a *App) handleQueryChanged() {
 	}
 
 	a.selectedIdx.Set(0)
+	if ParseInputTrigger(raw).Kind != TriggerNone {
+		return
+	}
 	switch a.tab.Peek() {
 	case "apps":
 		a.refreshApps()
@@ -468,43 +1075,823 @@ func (a *App) handleQueryChanged() {
 	}
 }
 
+func (a *App) handlePasteText(text string) bool {
+	if a.rawPasteRequested {
+		a.rawPasteRequested = false
+		return false
+	}
+	if a.runningPluginID.Peek() != "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		// macOS SurfaceCommand("paste") passes "" for image/file-only clipboards.
+		if a.svc.Todo != nil {
+			snap := a.svc.Todo.PeekClipboard()
+			if !snap.Concealed && (snap.Kind == "image" || snap.Kind == "files") {
+				a.handlePasteRichClipboard()
+				return true
+			}
+		}
+		return false
+	}
+	if strings.TrimSpace(a.query.Peek()) != "" {
+		return false
+	}
+	if IsLikelyCNShareCopy(trimmed) {
+		ch := MakeShareChip(trimmed)
+		a.addContextChip(ch)
+		a.lastRawPaste = trimmed
+		a.lastRawPasteChip = ch.ID
+		a.showReceipt("已识别分享口令 · 按 ⌘Z 还原纯文本")
+		return true
+	}
+	if IsLikelyURL(trimmed) {
+		ch := MakeURLChip(trimmed)
+		a.addContextChip(ch)
+		a.lastRawPaste = trimmed
+		a.lastRawPasteChip = ch.ID
+		a.showReceipt("已转为链接胶囊 · 按 ⌘Z 还原纯文本")
+		return true
+	}
+	return false
+}
+
+func (a *App) handlePasteRichClipboard() {
+	if a.svc.Todo == nil || a.runningPluginID.Peek() != "" {
+		return
+	}
+	snap := a.svc.Todo.PeekClipboard()
+	if snap.Concealed || snap.Kind == "empty" {
+		return
+	}
+	switch snap.Kind {
+	case "files":
+		for _, f := range snap.Files {
+			a.addContextChip(MakeFileChip(f))
+		}
+		a.showReceipt(fmt.Sprintf("已粘贴 %d 个文件", len(snap.Files)))
+	case "image":
+		a.addContextChip(MakeImageChip(snap.Label, snap.ImagePNG))
+		a.showReceipt("已粘贴剪贴板截图")
+	}
+}
+
+func (a *App) handleRawPlainPaste() {
+	txt := mygo.Clipboard.ReadText()
+	if txt == "" {
+		return
+	}
+	a.rawPasteRequested = true
+	a.query.Set(a.query.Peek() + txt)
+	a.handleQueryChanged()
+	a.rawPasteRequested = false
+}
+
+// ==================== All-Module Keyboard Navigation & Execution ====================
+
 func (a *App) handleQuerySubmit() {
+	if a.actionOpen.Peek() {
+		a.executeSelectedAction()
+		return
+	}
 	if a.runningPluginID.Peek() != "" {
 		return
 	}
-	idx := a.selectedIdx.Peek()
+
+	// 1. Slash command menu active
+	trig := a.currentTrigger()
+	if trig.Kind == TriggerSlash {
+		cmds := MatchSlashCommands(trig.Filter)
+		idx := a.selectedIdx.Peek()
+		if idx >= 0 && idx < len(cmds) {
+			a.executeSlashCommand(cmds[idx])
+		}
+		return
+	}
+	// 2. @ context / plugin menu active
+	if trig.Kind == TriggerAt {
+		targets := MatchAtTargets(trig.Filter, a.pluginList.Peek(), a.vaultProjects.Peek())
+		idx := a.selectedIdx.Peek()
+		if idx >= 0 && idx < len(targets) {
+			a.applyAtTarget(targets[idx])
+		}
+		return
+	}
+	// 3. Smart Intents active (chips present)
+	if intents := a.currentSmartIntents(); len(intents) > 0 {
+		idx := a.selectedIdx.Peek()
+		if idx >= 0 && idx < len(intents) {
+			a.executeSmartIntent(intents[idx])
+		}
+		return
+	}
+	// 4. Current module primary action
+	a.executePrimaryAt(a.selectedIdx.Peek())
+}
+
+func (a *App) handleTabKey() {
+	if a.runningPluginID.Peek() != "" {
+		return
+	}
+	if a.actionOpen.Peek() {
+		a.closeActionPanel()
+		return
+	}
+	trig := a.currentTrigger()
+	if trig.Kind == TriggerSlash {
+		cmds := MatchSlashCommands(trig.Filter)
+		idx := a.selectedIdx.Peek()
+		if idx >= 0 && idx < len(cmds) {
+			a.executeSlashCommand(cmds[idx])
+		}
+		return
+	}
+	if trig.Kind == TriggerAt {
+		targets := MatchAtTargets(trig.Filter, a.pluginList.Peek(), a.vaultProjects.Peek())
+		idx := a.selectedIdx.Peek()
+		if idx >= 0 && idx < len(targets) {
+			a.applyAtTarget(targets[idx])
+		}
+		return
+	}
+	if intents := a.currentSmartIntents(); len(intents) > 1 {
+		next := (a.selectedIdx.Peek() + 1) % len(intents)
+		a.selectedIdx.Set(next)
+		return
+	}
+	a.openActionPanel()
+}
+
+func (a *App) visibleItemCount() int {
+	trig := a.currentTrigger()
+	if trig.Kind == TriggerSlash {
+		return len(MatchSlashCommands(trig.Filter))
+	}
+	if trig.Kind == TriggerAt {
+		return len(MatchAtTargets(trig.Filter, a.pluginList.Peek(), a.vaultProjects.Peek()))
+	}
+	if intents := a.currentSmartIntents(); len(intents) > 0 {
+		return len(intents)
+	}
 	switch a.tab.Peek() {
 	case "apps":
-		cmds := a.matchedCommands.Peek()
-		if idx < len(cmds) {
-			a.openPlugin(cmds[idx].PluginID, cmds[idx].FeatureCode, a.query.Peek())
+		n := len(a.pinnedQuickEntries()) + len(a.matchedCommands.Peek()) + len(a.appItems.Peek())
+		if n == 0 && strings.TrimSpace(a.query.Peek()) != "" {
+			return len(BuildFallbackIntents(a.query.Peek()))
+		}
+		return n
+	case "files":
+		return len(a.fileResult.Peek().Items)
+	case "vault":
+		return len(a.vaultDocs.Peek())
+	case "todo":
+		return len(a.todoSummary.Peek().Items)
+	case "favorites":
+		return len(a.favResult.Peek().Items)
+	case "plugins":
+		return len(a.filteredPlugins())
+	}
+	return 0
+}
+
+type pinnedEntry struct {
+	ID          string
+	Name        string
+	Subtitle    string
+	PluginID    string
+	FeatureCode string
+	TargetTab   string
+}
+
+// pinnedQuickEntries returns the spatially stable pinned shortcuts shown only on empty Apps root.
+func (a *App) pinnedQuickEntries() []pinnedEntry {
+	if a.tab.Peek() != "apps" || strings.TrimSpace(a.query.Peek()) != "" {
+		return nil
+	}
+	return []pinnedEntry{
+		{ID: "pin-bili", Name: "B 站音乐", Subtitle: "内置插件 · 搜歌并呼出迷你悬浮窗", PluginID: "bili-music", FeatureCode: "bili-music"},
+		{ID: "pin-notes", Name: "速记便签", Subtitle: "内置插件 · 随时随地记灵感想法", PluginID: "quick-notes", FeatureCode: "quick-notes"},
+	}
+}
+
+func (a *App) filteredPlugins() []plugins.PluginInfo {
+	list := a.pluginList.Peek()
+	q := strings.ToLower(strings.TrimSpace(a.query.Peek()))
+	if q == "" {
+		return list
+	}
+	out := make([]plugins.PluginInfo, 0, len(list))
+	for _, p := range list {
+		if strings.Contains(strings.ToLower(p.Manifest.Name), q) ||
+			strings.Contains(strings.ToLower(p.Manifest.ID), q) ||
+			strings.Contains(strings.ToLower(p.Manifest.Description), q) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (a *App) moveSelection(delta int) {
+	if a.actionOpen.Peek() {
+		acts := FilterActionItems(a.currentActions(), a.actionQuery.Peek())
+		if len(acts) == 0 {
+			a.actionIdx.Set(0)
 			return
 		}
-		appIdx := idx - len(cmds)
+		next := (a.actionIdx.Peek() + delta + len(acts)) % len(acts)
+		a.actionIdx.Set(next)
+		return
+	}
+	if a.runningPluginID.Peek() != "" {
+		return
+	}
+	a.navFreeze.MarkKeyboardNav(time.Now())
+	maxCount := a.visibleItemCount()
+	if maxCount <= 0 {
+		a.selectedIdx.Set(0)
+		return
+	}
+	next := (a.selectedIdx.Peek() + delta + maxCount) % maxCount
+	a.selectedIdx.Set(next)
+}
+
+func (a *App) executePrimaryAt(idx int) {
+	if idx < 0 {
+		return
+	}
+	switch a.tab.Peek() {
+	case "apps":
+		pins := a.pinnedQuickEntries()
+		if idx < len(pins) {
+			p := pins[idx]
+			if p.PluginID != "" {
+				a.openPlugin(p.PluginID, p.FeatureCode, "")
+			} else if p.TargetTab != "" {
+				a.switchTab(p.TargetTab)
+			}
+			return
+		}
+		rem := idx - len(pins)
+		cmds := a.matchedCommands.Peek()
+		if rem < len(cmds) {
+			a.openPlugin(cmds[rem].PluginID, cmds[rem].FeatureCode, a.query.Peek())
+			return
+		}
+		appIdx := rem - len(cmds)
 		items := a.appItems.Peek()
 		if appIdx >= 0 && appIdx < len(items) && a.svc.Apps != nil {
-			if err := a.svc.Apps.Launch(items[appIdx].Path); err != nil {
+			if err := a.svc.Apps.LaunchWithQuery(items[appIdx].Path, a.query.Peek()); err != nil {
 				a.toast("启动应用失败："+err.Error(), true)
+			} else {
+				a.refreshApps()
+			}
+			return
+		}
+		if len(pins) == 0 && len(cmds) == 0 && len(items) == 0 && strings.TrimSpace(a.query.Peek()) != "" {
+			fbs := BuildFallbackIntents(a.query.Peek())
+			if idx < len(fbs) {
+				a.executeSmartIntent(fbs[idx])
 			}
 		}
 	case "files":
 		res := a.fileResult.Peek()
-		if idx >= 0 && idx < len(res.Items) && a.svc.Files != nil {
+		if idx < len(res.Items) && a.svc.Files != nil {
 			if err := a.svc.Files.OpenFile(res.Items[idx].Path); err != nil {
 				a.toast("打开文件失败："+err.Error(), true)
 			}
 		}
-	case "todo":
-		q := strings.TrimSpace(a.query.Peek())
-		if q != "" && a.svc.Todo != nil {
-			if _, err := a.svc.Todo.QuickAdd(todo.QuickAddRequest{Title: q, SourceType: "launcher"}); err != nil {
-				a.toast("添加待办失败："+err.Error(), true)
-			} else {
-				a.query.Set("")
-				a.refreshTodo()
-				a.toast("已加入待办："+q, false)
+	case "vault":
+		docs := a.vaultDocs.Peek()
+		if idx < len(docs) && a.svc.Vault != nil && docs[idx].ActiveVersionID != "" {
+			if err := a.svc.Vault.OpenVersion(docs[idx].ActiveVersionID); err != nil {
+				a.toast("打开归档失败："+err.Error(), true)
 			}
 		}
+	case "todo":
+		q := strings.TrimSpace(a.query.Peek())
+		sum := a.todoSummary.Peek()
+		if len(sum.Items) == 0 && q != "" {
+			a.query.Set("")
+			a.quickAddTodoItem(q, "", nil)
+			return
+		}
+		if idx < len(sum.Items) && a.svc.Todo != nil {
+			item := sum.Items[idx]
+			if _, err := a.svc.Todo.ToggleStatus(item.ID); err != nil {
+				a.toast("更新待办失败："+err.Error(), true)
+			} else {
+				a.refreshTodo()
+				if item.Status == "todo" {
+					a.showReceipt("✓ 已完成：" + truncateRunes(item.Title, 16))
+				} else {
+					a.showReceipt("已重新打开待办")
+				}
+			}
+		}
+	case "favorites":
+		res := a.favResult.Peek()
+		if idx < len(res.Items) && a.svc.Favorites != nil {
+			if err := a.svc.Favorites.OpenURL(res.Items[idx].URL); err != nil {
+				a.toast("打开收藏失败："+err.Error(), true)
+			}
+		}
+	case "plugins":
+		list := a.filteredPlugins()
+		if idx < len(list) {
+			pl := list[idx]
+			if pl.Enabled {
+				featCode := pl.Manifest.ID
+				if len(pl.Manifest.Features) > 0 {
+					featCode = pl.Manifest.Features[0].Code
+				}
+				a.openPlugin(pl.Manifest.ID, featCode, "")
+			} else if a.svc.Plugins != nil {
+				_, _ = a.svc.Plugins.SetEnabled(pl.Manifest.ID, true)
+				a.refreshPlugins()
+				a.showReceipt("已启用插件：" + pl.Manifest.Name)
+			}
+		}
+	}
+}
+
+func (a *App) executeSecondaryAt(idx int) {
+	acts := a.currentActionsForIndex(idx)
+	if len(acts) >= 2 && acts[1].Run != nil {
+		a.triggerActionItem(acts[1])
+	}
+}
+
+// ==================== Unified Action Panel (Tab / Cmd+K) ====================
+
+func (a *App) openActionPanel() {
+	if a.runningPluginID.Peek() != "" {
+		return
+	}
+	acts := a.currentActions()
+	if len(acts) == 0 {
+		return
+	}
+	a.confirmGuard.Reset()
+	a.actionConfirmID.Set("")
+	a.actionQuery.Set("")
+	a.actionIdx.Set(0)
+	a.actionOpen.Set(true)
+}
+
+func (a *App) closeActionPanel() {
+	a.confirmGuard.Reset()
+	a.actionConfirmID.Set("")
+	a.actionOpen.Set(false)
+}
+
+func (a *App) currentActions() []ActionItem {
+	return a.currentActionsForIndex(a.selectedIdx.Peek())
+}
+
+func (a *App) currentActionsForIndex(idx int) []ActionItem {
+	if idx < 0 {
+		idx = 0
+	}
+	switch a.tab.Peek() {
+	case "apps":
+		pins := a.pinnedQuickEntries()
+		if idx < len(pins) {
+			p := pins[idx]
+			return []ActionItem{
+				{ID: "pin-open", Label: "进入插件：" + p.Name, Shortcut: "↵", Primary: true, Run: func() { a.openPlugin(p.PluginID, p.FeatureCode, "") }},
+				{ID: "pin-refresh", Label: "刷新本机应用列表", Shortcut: "⌘R", Run: a.refreshAppsWithToast},
+			}
+		}
+		rem := idx - len(pins)
+		cmds := a.matchedCommands.Peek()
+		if rem < len(cmds) {
+			c := cmds[rem]
+			return []ActionItem{
+				{ID: "cmd-open", Label: "进入插件：" + c.PluginName, Shortcut: "↵", Primary: true, Run: func() { a.openPlugin(c.PluginID, c.FeatureCode, a.query.Peek()) }},
+			}
+		}
+		appIdx := rem - len(cmds)
+		items := a.appItems.Peek()
+		if appIdx >= 0 && appIdx < len(items) {
+			it := items[appIdx]
+			return []ActionItem{
+				{ID: "app-launch", Label: "启动 " + it.Name, Shortcut: "↵", Primary: true, Run: func() {
+					if a.svc.Apps != nil {
+						_ = a.svc.Apps.LaunchWithQuery(it.Path, a.query.Peek())
+						a.refreshApps()
+					}
+				}},
+				{ID: "app-reveal", Label: "在访达中定位应用", Shortcut: "⌘↵", Run: func() {
+					if a.svc.Files != nil {
+						_ = a.svc.Files.RevealFile(it.Path)
+					}
+				}},
+				{ID: "app-copy", Label: "复制应用路径", Shortcut: "⌘C", Run: func() { a.copyTextWithReceipt(it.Path, "已复制应用路径") }},
+				{ID: "app-refresh", Label: "重新扫描全部本机应用", Shortcut: "⌘R", Run: a.refreshAppsWithToast},
+			}
+		}
+	case "files":
+		res := a.fileResult.Peek()
+		if idx < len(res.Items) {
+			fi := res.Items[idx]
+			acts := []ActionItem{
+				{ID: "file-open", Label: "默认程序打开", Shortcut: "↵", Primary: true, Run: func() {
+					if a.svc.Files != nil {
+						if err := a.svc.Files.OpenFile(fi.Path); err != nil {
+							a.toast("打开失败："+err.Error(), true)
+						}
+					}
+				}},
+				{ID: "file-reveal", Label: "在访达中定位", Shortcut: "⌘↵", Run: func() {
+					if a.svc.Files != nil {
+						_ = a.svc.Files.RevealFile(fi.Path)
+					}
+				}},
+			}
+			if !fi.IsDir {
+				acts = append(acts, ActionItem{
+					ID: "file-vault", Label: "归档到部门项目…", Run: func() {
+						a.addContextChip(MakeFileChip(fi.Path))
+						a.showReceipt("已载入归档胶囊 · 按 ↵ 一键归档")
+					},
+				})
+			}
+			acts = append(acts,
+				ActionItem{ID: "file-todo", Label: "一键加入待办（挂路径引用）", Run: func() { a.addPathsToTodo([]string{fi.Path}) }},
+				ActionItem{ID: "file-copy", Label: "复制完整路径", Shortcut: "⌘C", Run: func() { a.copyTextWithReceipt(fi.Path, "已复制文件路径") }},
+			)
+			return acts
+		}
+	case "vault":
+		docs := a.vaultDocs.Peek()
+		if idx < len(docs) {
+			doc := docs[idx]
+			acts := []ActionItem{
+				{ID: "vault-open", Label: "打开当前版本", Shortcut: "↵", Primary: true, Run: func() {
+					if a.svc.Vault != nil && doc.ActiveVersionID != "" {
+						_ = a.svc.Vault.OpenVersion(doc.ActiveVersionID)
+					}
+				}},
+				{ID: "vault-reveal", Label: "在访达中定位当前版", Shortcut: "⌘↵", Run: func() {
+					if a.svc.Vault != nil && doc.ActiveVersionID != "" {
+						_ = a.svc.Vault.RevealVersion(doc.ActiveVersionID)
+					}
+				}},
+				{ID: "vault-todo", Label: "将当前版本加入待办", Run: func() {
+					for _, v := range doc.Versions {
+						if v.ID == doc.ActiveVersionID {
+							a.addPathsToTodo([]string{v.FilePath})
+							return
+						}
+					}
+				}},
+			}
+			for _, v := range doc.Versions {
+				ver := v
+				if ver.ID == doc.ActiveVersionID {
+					continue
+				}
+				acts = append(acts, ActionItem{
+					ID:    "vault-switch-" + ver.ID,
+					Label: "切换当前版为 " + ver.VersionLabel,
+					Group: "历史版本",
+					Run: func() {
+						if a.svc.Vault != nil {
+							if _, err := a.svc.Vault.SetActiveVersion(doc.ID, ver.ID); err != nil {
+								a.toast("切换版本失败："+err.Error(), true)
+							} else {
+								a.refreshVault()
+								a.showReceipt("已切换当前版为 " + ver.VersionLabel)
+							}
+						}
+					},
+				})
+			}
+			return acts
+		}
+	case "todo":
+		sum := a.todoSummary.Peek()
+		if idx < len(sum.Items) {
+			it := sum.Items[idx]
+			toggleLbl := "标为已完成"
+			if it.Status == "done" {
+				toggleLbl = "重新标为待办"
+			}
+			acts := []ActionItem{
+				{ID: "todo-toggle", Label: toggleLbl, Shortcut: "↵", Primary: true, Run: func() {
+					if a.svc.Todo != nil {
+						_, _ = a.svc.Todo.ToggleStatus(it.ID)
+						a.refreshTodo()
+						a.showReceipt("✓ 已更新待办状态")
+					}
+				}},
+			}
+			if len(it.Attachments) > 0 {
+				firstAtt := it.Attachments[0]
+				acts = append(acts, ActionItem{
+					ID: "todo-open-att", Label: "打开首个附件：" + truncateRunes(firstAtt.Label, 14), Shortcut: "⌘↵", Run: func() {
+						if firstAtt.Kind == "image" && firstAtt.PreviewURL != "" {
+							a.lightboxURL.Set(firstAtt.PreviewURL)
+							a.lightboxLabel.Set(firstAtt.Label)
+							a.lightboxOpen.Set(true)
+						} else if a.svc.Todo != nil {
+							_ = a.svc.Todo.OpenAttachment(firstAtt.ID)
+						}
+					},
+				})
+			}
+			acts = append(acts,
+				ActionItem{ID: "todo-attach", Label: "追加本地文件或网址附件…", Run: func() {
+					a.todoAttachTodoID.Set(it.ID)
+					a.todoAttachInput.Set("")
+				}},
+				ActionItem{ID: "todo-copy", Label: "复制待办标题", Shortcut: "⌘C", Run: func() { a.copyTextWithReceipt(it.Title, "已复制待办标题") }},
+				ActionItem{ID: "todo-del", Label: "删除待办（支持 ⌘Z 撤销）", Shortcut: "⌘⌫", Danger: true, Run: func() { a.deleteTodoWithUndo(it) }},
+			)
+			return acts
+		}
+	case "favorites":
+		res := a.favResult.Peek()
+		if idx < len(res.Items) {
+			fav := res.Items[idx]
+			nextSt := "read"
+			toggleLbl := "标为已看"
+			if fav.Status == "read" {
+				nextSt = "unread"
+				toggleLbl = "标为未看"
+			}
+			return []ActionItem{
+				{ID: "fav-open", Label: "在浏览器中打开原页", Shortcut: "↵", Primary: true, Run: func() {
+					if a.svc.Favorites != nil {
+						_ = a.svc.Favorites.OpenURL(fav.URL)
+					}
+				}},
+				{ID: "fav-todo", Label: "一键转入待办清单", Shortcut: "⌘↵", Run: func() {
+					if a.svc.Favorites != nil {
+						if _, err := a.svc.Favorites.SendToTodo(fav.ID); err != nil {
+							a.toast("转待办失败："+err.Error(), true)
+						} else {
+							a.refreshTodo()
+							a.showReceipt("已转入待办：" + truncateRunes(fav.Title, 14))
+						}
+					}
+				}},
+				{ID: "fav-toggle", Label: toggleLbl, Run: func() {
+					if a.svc.Favorites != nil {
+						_, _ = a.svc.Favorites.MarkStatus(fav.ID, nextSt)
+						a.refreshFavorites()
+						a.showReceipt("已" + toggleLbl)
+					}
+				}},
+				{ID: "fav-copy", Label: "复制干净链接", Shortcut: "⌘C", Run: func() { a.copyTextWithReceipt(fav.URL, "已复制收藏链接") }},
+				{ID: "fav-del", Label: "删除收藏（支持 ⌘Z 撤销）", Shortcut: "⌘⌫", Danger: true, Run: func() { a.deleteFavoriteWithUndo(fav) }},
+			}
+		}
+	case "plugins":
+		list := a.filteredPlugins()
+		if idx < len(list) {
+			pl := list[idx]
+			featCode := pl.Manifest.ID
+			if len(pl.Manifest.Features) > 0 {
+				featCode = pl.Manifest.Features[0].Code
+			}
+			acts := []ActionItem{}
+			if pl.Enabled {
+				acts = append(acts, ActionItem{ID: "pl-open", Label: "打开运行 " + pl.Manifest.Name, Shortcut: "↵", Primary: true, Run: func() { a.openPlugin(pl.Manifest.ID, featCode, "") }})
+			}
+			toggleLbl := "停用插件"
+			if !pl.Enabled {
+				toggleLbl = "启用插件"
+			}
+			acts = append(acts, ActionItem{ID: "pl-toggle", Label: toggleLbl, Shortcut: "⌘↵", Run: func() {
+				if a.svc.Plugins != nil {
+					_, _ = a.svc.Plugins.SetEnabled(pl.Manifest.ID, !pl.Enabled)
+					a.refreshPlugins()
+					a.showReceipt("已" + toggleLbl)
+				}
+			}})
+			if !pl.IsBuiltin {
+				acts = append(acts, ActionItem{
+					ID: "pl-uninstall", Label: "卸载本地插件", Danger: true, NeedsConfirm: true, Run: func() {
+						if a.svc.Plugins != nil {
+							if err := a.svc.Plugins.Uninstall(pl.Manifest.ID); err != nil {
+								a.toast("卸载失败："+err.Error(), true)
+							} else {
+								a.refreshPlugins()
+								a.showReceipt("已卸载插件：" + pl.Manifest.Name)
+							}
+						}
+					},
+				})
+			}
+			return acts
+		}
+	}
+	return nil
+}
+
+func (a *App) triggerActionItem(act ActionItem) {
+	now := time.Now()
+	if act.NeedsConfirm {
+		if a.confirmGuard.CanExecute(act.ID, now) {
+			a.confirmGuard.Reset()
+			a.actionConfirmID.Set("")
+			a.closeActionPanel()
+			if act.Run != nil {
+				act.Run()
+			}
+			return
+		}
+		if !a.confirmGuard.IsArmed(act.ID, now) {
+			a.confirmGuard.Arm(act.ID, now)
+			a.actionConfirmID.Set(act.ID)
+			if a.hasUIContext() {
+				go func(id string) {
+					time.Sleep(ConfirmAutoDisarm + 60*time.Millisecond)
+					a.postUI(func() {
+						if a.actionConfirmID.Peek() == id && !a.confirmGuard.IsArmed(id, time.Now()) {
+							a.actionConfirmID.Set("")
+						}
+					})
+				}(act.ID)
+			}
+		}
+		return
+	}
+	a.closeActionPanel()
+	if act.Run != nil {
+		act.Run()
+	}
+}
+
+func (a *App) executeSelectedAction() {
+	acts := FilterActionItems(a.currentActions(), a.actionQuery.Peek())
+	idx := a.actionIdx.Peek()
+	if idx >= 0 && idx < len(acts) {
+		a.triggerActionItem(acts[idx])
+	}
+}
+
+func (a *App) deleteTodoWithUndo(item todo.TodoItem) {
+	if a.svc.Todo == nil {
+		return
+	}
+	if err := a.svc.Todo.Delete(item.ID); err != nil {
+		a.toast("删除失败："+err.Error(), true)
+		return
+	}
+	a.refreshTodo()
+	captured := item
+	a.pushUndo(UndoRecord{
+		Label:     "已删除待办（未删原文件）",
+		CreatedAt: time.Now(),
+		Restore: func() error {
+			_, err := a.svc.Todo.Restore(captured)
+			return err
+		},
+	})
+}
+
+func (a *App) deleteFavoriteWithUndo(fav favorites.FavoriteItem) {
+	if a.svc.Favorites == nil {
+		return
+	}
+	if err := a.svc.Favorites.Delete(fav.ID); err != nil {
+		a.toast("删除失败："+err.Error(), true)
+		return
+	}
+	a.refreshFavorites()
+	captured := fav
+	a.pushUndo(UndoRecord{
+		Label:     "已删除收藏：" + truncateRunes(fav.Title, 14),
+		CreatedAt: time.Now(),
+		Restore: func() error {
+			_, err := a.svc.Favorites.Restore(captured)
+			return err
+		},
+	})
+}
+
+func (a *App) refreshAppsWithToast() {
+	if a.svc.Apps == nil {
+		return
+	}
+	if n, err := a.svc.Apps.Refresh(); err != nil {
+		a.toast("扫描应用失败："+err.Error(), true)
+	} else {
+		a.refreshApps()
+		a.showReceipt(fmt.Sprintf("已扫描 %d 个本机应用", n))
+	}
+}
+
+// ==================== Service Refreshers ====================
+
+func (a *App) clampSelection() {
+	n := a.visibleItemCount()
+	if n <= 0 {
+		a.selectedIdx.Set(0)
+		return
+	}
+	if a.selectedIdx.Peek() >= n {
+		a.selectedIdx.Set(n - 1)
+	}
+}
+
+func (a *App) copySelectedPrimary() bool {
+	if a.runningPluginID.Peek() != "" || a.actionOpen.Peek() {
+		return false
+	}
+	idx := a.selectedIdx.Peek()
+	switch a.tab.Peek() {
+	case "apps":
+		pins := a.pinnedQuickEntries()
+		cmds := a.matchedCommands.Peek()
+		appIdx := idx - len(pins) - len(cmds)
+		items := a.appItems.Peek()
+		if appIdx >= 0 && appIdx < len(items) {
+			a.copyTextWithReceipt(items[appIdx].Path, "已复制应用路径")
+			return true
+		}
+	case "files":
+		items := a.fileResult.Peek().Items
+		if idx >= 0 && idx < len(items) {
+			a.copyTextWithReceipt(items[idx].Path, "已复制文件路径")
+			return true
+		}
+	case "vault":
+		docs := a.vaultDocs.Peek()
+		if idx >= 0 && idx < len(docs) {
+			for _, v := range docs[idx].Versions {
+				if v.ID == docs[idx].ActiveVersionID {
+					a.copyTextWithReceipt(v.FilePath, "已复制归档文件路径")
+					return true
+				}
+			}
+		}
+	case "todo":
+		items := a.todoSummary.Peek().Items
+		if idx >= 0 && idx < len(items) {
+			a.copyTextWithReceipt(items[idx].Title, "已复制待办标题")
+			return true
+		}
+	case "favorites":
+		items := a.favResult.Peek().Items
+		if idx >= 0 && idx < len(items) {
+			a.copyTextWithReceipt(items[idx].URL, "已复制收藏链接")
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) deleteSelectedPrimary() bool {
+	if a.runningPluginID.Peek() != "" || a.actionOpen.Peek() {
+		return false
+	}
+	idx := a.selectedIdx.Peek()
+	switch a.tab.Peek() {
+	case "todo":
+		items := a.todoSummary.Peek().Items
+		if idx >= 0 && idx < len(items) {
+			a.deleteTodoWithUndo(items[idx])
+			return true
+		}
+	case "favorites":
+		items := a.favResult.Peek().Items
+		if idx >= 0 && idx < len(items) {
+			a.deleteFavoriteWithUndo(items[idx])
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) refreshActiveTabWithReceipt() {
+	if a.runningPluginID.Peek() != "" {
+		return
+	}
+	switch a.tab.Peek() {
+	case "files":
+		a.refreshFiles()
+		a.showReceipt("已刷新文件列表")
+	case "vault":
+		a.refreshVault()
+		a.showReceipt("已刷新归档文档")
+	case "todo":
+		a.refreshTodo()
+		a.showReceipt("已刷新待办清单")
+	case "favorites":
+		a.refreshFavorites()
+		a.showReceipt("已刷新收藏列表")
+	case "plugins":
+		a.refreshPlugins()
+		a.showReceipt("已刷新插件列表")
+	case "settings":
+		a.refreshSettings()
+		a.showReceipt("已刷新设置")
+	default:
+		a.refreshAppsWithToast()
 	}
 }
 
@@ -522,6 +1909,7 @@ func (a *App) refreshApps() {
 			a.matchedCommands.Set(nil)
 		}
 	}
+	a.clampSelection()
 }
 
 func (a *App) refreshFiles() {
@@ -533,7 +1921,31 @@ func (a *App) refreshFiles() {
 		Kind:  a.fileKind.Peek(),
 		Limit: 80,
 	})
+	prev := a.fileResult.Peek()
+	if prev.Stats.Indexing && !res.Stats.Indexing {
+		now := time.Now()
+		a.islandMu.Lock()
+		a.indexDoneAt = now
+		a.islandMu.Unlock()
+		a.islandTick.Set(a.islandTick.Peek() + 1)
+		a.scheduleIslandBump(IslandIndexDoneWindow + 100*time.Millisecond)
+	}
 	a.fileResult.Set(res)
+	a.navFreeze.Flush()
+	a.navFreezePending.Set(0)
+	a.clampSelection()
+}
+
+func (a *App) refreshFilesFromBackground() {
+	if a.svc.Files == nil {
+		return
+	}
+	if a.tab.Peek() == "files" && a.navFreeze.IsFrozen(time.Now()) {
+		a.navFreeze.RecordDeferredUpdate(1)
+		a.navFreezePending.Set(a.navFreeze.PendingCount())
+		return
+	}
+	a.refreshFiles()
 }
 
 func (a *App) refreshVault() {
@@ -548,6 +1960,7 @@ func (a *App) refreshVault() {
 	if err == nil {
 		a.vaultDocs.Set(docs)
 	}
+	a.clampSelection()
 }
 
 func (a *App) refreshTodo() {
@@ -558,6 +1971,7 @@ func (a *App) refreshTodo() {
 	if err == nil {
 		a.todoSummary.Set(sum)
 	}
+	a.clampSelection()
 }
 
 func (a *App) refreshFavorites() {
@@ -572,6 +1986,7 @@ func (a *App) refreshFavorites() {
 	if err == nil {
 		a.favResult.Set(res)
 	}
+	a.clampSelection()
 }
 
 func (a *App) refreshPlugins() {
@@ -581,6 +1996,7 @@ func (a *App) refreshPlugins() {
 	a.pluginList.Set(a.svc.Plugins.List())
 	a.floatingList.Set(a.svc.Plugins.ListFloatingWindows())
 	a.musicState.Set(a.svc.Plugins.GetMusicState())
+	a.clampSelection()
 }
 
 func (a *App) refreshSettings() {
@@ -591,15 +2007,62 @@ func (a *App) refreshSettings() {
 	a.settingsView.Set(v)
 	a.shortcutInput.Set(v.Config.Shortcut)
 	a.hideOnBlurSig.Set(v.Config.HideOnBlur)
+	a.compactModeSig.Set(v.Config.CompactMode)
+	a.clipboardAwareSig.Set(v.Config.ClipboardAware)
+	a.autoResetSecSig.Set(v.Config.AutoResetSeconds)
 }
 
-// loadRemoteImage resolves local app icons & todo attachments directly from memory/disk
-// (zero loopback TCP HTTP), and fetches remote cover images asynchronously with per-URL signal updates.
+func (a *App) quickAddTodoItem(title, note string, atts []todo.AttachmentInput) {
+	if a.svc.Todo == nil {
+		return
+	}
+	if _, err := a.svc.Todo.QuickAdd(todo.QuickAddRequest{
+		Title:       title,
+		Note:        note,
+		SourceType:  "manual",
+		Attachments: atts,
+	}); err != nil {
+		a.toast("添加待办失败："+err.Error(), true)
+		return
+	}
+	a.refreshTodo()
+	a.showReceipt("✓ 已加入待办：" + truncateRunes(title, 16))
+}
+
+func (a *App) addPathsToTodo(paths []string) {
+	if a.svc.Todo == nil || len(paths) == 0 {
+		return
+	}
+	atts := make([]todo.AttachmentInput, 0, len(paths))
+	for _, p := range paths {
+		atts = append(atts, todo.AttachmentInput{
+			Kind:   "file",
+			Target: p,
+			Label:  filepath.Base(p),
+		})
+	}
+	title := "处理文件：" + filepath.Base(paths[0])
+	if len(paths) > 1 {
+		title = fmt.Sprintf("处理 %d 个文件（%s 等）", len(paths), filepath.Base(paths[0]))
+	}
+	if _, err := a.svc.Todo.QuickAdd(todo.QuickAddRequest{
+		Title:       title,
+		SourceType:  "drop",
+		Attachments: atts,
+	}); err != nil {
+		a.toast("加入待办失败："+err.Error(), true)
+		return
+	}
+	a.refreshTodo()
+	a.showReceipt("✓ 已将文件加入待办")
+}
+
+// ==================== Zero-HTTP Local Image Loader ====================
+
 func (a *App) loadRemoteImage(imgURL string) ui.ImageSource {
 	if strings.TrimSpace(imgURL) == "" {
 		return nil
 	}
-
 	a.imgMu.RLock()
 	entry, exists := a.imgCache[imgURL]
 	a.imgMu.RUnlock()
@@ -612,7 +2075,6 @@ func (a *App) loadRemoteImage(imgURL string) ui.ImageSource {
 				clear(a.imgCache)
 			}
 			entry = &imgCacheEntry{ready: ui.NewSignal(false)}
-			// Fast synchronous zero-HTTP path for local in-memory app icons and local todo attachments.
 			if raw, ok := a.tryLoadLocalImageBytes(imgURL); ok {
 				if decoded, err := ui.DecodeImage(raw); err == nil && decoded != nil {
 					entry.src = decoded
@@ -624,7 +2086,6 @@ func (a *App) loadRemoteImage(imgURL string) ui.ImageSource {
 		a.imgMu.Unlock()
 	}
 
-	// Track ONLY this URL's signal so loading one icon never redraws unrelated rows.
 	if entry.ready.Get() {
 		a.imgMu.RLock()
 		src := entry.src
@@ -687,10 +2148,10 @@ func (a *App) tryLoadLocalImageBytes(imgURL string) ([]byte, bool) {
 }
 
 func (a *App) avatarOrImage(imgURL string, size float32, radius float32, fallback string, accent bool) {
-	bg := colorChipBg
+	bg := colorChipNeutralBg
 	fg := s.Palette.TextMuted
 	if accent {
-		bg = s.LightDark(s.RGBA(37, 99, 235, 0.14), s.RGBA(59, 130, 246, 0.22))
+		bg = colorChipModeBg
 		fg = s.Palette.Accent
 	}
 	ui.Box().Style(
@@ -709,8 +2170,8 @@ func (a *App) avatarOrImage(imgURL string, size float32, radius float32, fallbac
 				return
 			}
 			ui.Text(firstRuneUpper(fallback)).Style(
-				s.FontSize(size*0.42),
-				s.FontWeight(s.Bold),
+				s.FontSize(size*0.44),
+				s.FontWeight(s.Semibold),
 				s.TextColor(fg),
 			)
 		})
@@ -719,27 +2180,72 @@ func (a *App) avatarOrImage(imgURL string, size float32, radius float32, fallbac
 
 func (a *App) searchPlaceholder() string {
 	if a.runningPluginID.Get() != "" {
-		return "当前在插件中，按 Esc 返回主面板…"
+		return "当前在插件中，按 Esc 返回…"
+	}
+	if len(a.chips.Get()) > 0 {
+		return "输入备注或关键词，回车直接执行推荐动作…"
 	}
 	switch a.tab.Get() {
 	case "files":
-		return "搜索本地文件… 支持 ext:pdf  dir:  file:  拼音首字母"
+		return "搜索本地文件… 支持 ext:pdf  dir:  拼音首字母"
 	case "vault":
-		return "筛选部门项目文档名、版本号或备注…"
+		return "筛选部门项目文档、版本号或备注…"
 	case "todo":
-		return "筛选待办，或输入内容直接回车快速新增一条待办…"
+		return "筛选待办，或输入事项回车快速新增…"
 	case "favorites":
 		return "搜索抖音 / 知乎 / 小红书收藏标题或作者…"
 	case "plugins":
 		return "筛选已安装的 JS 插件…"
 	case "settings":
-		return "在下方调整全局快捷键、外观主题与失焦隐藏设置"
+		return "调整全局快捷键、外观主题与窗口行为"
 	default:
-		return "搜索应用、拼音或插件命令… (f 文件 / v 归档 / t 待办 / c 收藏 / bz 音乐)"
+		return "搜应用、文件或命令… 敲 / 切模块、@ 唤插件、Tab 展开动作"
 	}
 }
 
-// MainView constructs the complete MyGo Native UI launcher view tree.
+func (a *App) handleEscapeKey() {
+	if a.lightboxOpen.Peek() {
+		a.lightboxOpen.Set(false)
+		return
+	}
+	if a.actionOpen.Peek() {
+		a.closeActionPanel()
+		return
+	}
+	if a.dismissOpenDrawers() {
+		return
+	}
+	if a.runningPluginID.Peek() != "" {
+		a.runningPluginID.Set("")
+		return
+	}
+	if a.query.Peek() != "" {
+		a.query.Set("")
+		a.handleQueryChanged()
+		return
+	}
+	if len(a.chips.Peek()) > 0 {
+		a.clearContextChips()
+		return
+	}
+	if a.tab.Peek() != "apps" {
+		a.switchTab("apps")
+		return
+	}
+	if a.onHide != nil {
+		a.onHide()
+	}
+}
+
+func (a *App) triggerActionSlot(slot int) {
+	acts := FilterActionItems(a.currentActions(), a.actionQuery.Peek())
+	if slot >= 0 && slot < len(acts) {
+		a.triggerActionItem(acts[slot])
+	}
+}
+
+// ==================== MainView & Global Keyboard Shortcuts ====================
+
 func (a *App) MainView() {
 	ctx := ui.Current()
 	a.ctxMu.Lock()
@@ -747,33 +2253,142 @@ func (a *App) MainView() {
 	a.ctxMu.Unlock()
 	a.applyThemeToCtx(a.themeMode.Peek())
 
-	// Window-level keyboard navigation
-	ui.Shortcut(0, ui.KeyEscape, func() {
-		if a.lightboxOpen.Peek() {
-			a.lightboxOpen.Set(false)
+	// Persist Settings ui.Switch changes reactively (never override Switch's internal OnClick).
+	ui.Watch(a.hideOnBlurSig.Get, func(v, _ bool) {
+		if a.svc.Settings == nil || v == a.svc.Settings.CurrentConfig().HideOnBlur {
 			return
 		}
-		if a.runningPluginID.Peek() != "" {
-			a.runningPluginID.Set("")
-			return
-		}
-		if a.query.Peek() != "" {
-			a.query.Set("")
-			a.handleQueryChanged()
-			return
-		}
-		if a.onHide != nil {
-			a.onHide()
+		if view, err := a.svc.Settings.UpdateHideOnBlur(v); err == nil {
+			a.settingsView.Set(view)
+			if v {
+				a.showReceipt("已开启失焦自动隐藏")
+			} else {
+				a.showReceipt("已关闭失焦自动隐藏")
+			}
 		}
 	})
-	ui.Shortcut(0, ui.KeyDown, func() {
-		a.moveSelection(1)
+	ui.Watch(a.compactModeSig.Get, func(v, _ bool) {
+		if a.svc.Settings == nil || v == a.svc.Settings.CurrentConfig().CompactMode {
+			return
+		}
+		if view, err := a.svc.Settings.UpdateCompactMode(v); err == nil {
+			a.settingsView.Set(view)
+			if v {
+				a.showReceipt("已开启紧凑模式")
+			} else {
+				a.showReceipt("已切换标准模式")
+			}
+		}
 	})
-	ui.Shortcut(0, ui.KeyUp, func() {
-		a.moveSelection(-1)
+	ui.Watch(a.clipboardAwareSig.Get, func(v, _ bool) {
+		if a.svc.Settings == nil || v == a.svc.Settings.CurrentConfig().ClipboardAware {
+			return
+		}
+		if view, err := a.svc.Settings.UpdateClipboardAware(v); err == nil {
+			a.settingsView.Set(view)
+			if !v {
+				a.clipSuggestion.Set(nil)
+				a.showReceipt("已关闭唤起时剪贴板感知")
+			} else {
+				a.showReceipt("已开启唤起时剪贴板感知")
+			}
+		}
+	})
+	// Always reset Tier-2 confirm arming whenever Action Panel closes (Esc, backdrop click, etc.).
+	ui.Watch(a.actionOpen.Get, func(open, _ bool) {
+		if !open {
+			a.confirmGuard.Reset()
+			a.actionConfirmID.Set("")
+		}
 	})
 
-	// Root window container with native OS file drag-and-drop support
+	// Progressive deterministic Esc unwind
+	ui.Shortcut(0, ui.KeyEscape, func() { a.handleEscapeKey() })
+	// Pop-to-Root (Cmd+Esc)
+	ui.Shortcut(ui.Cmd, ui.KeyEscape, func() { a.popToRoot() })
+	// Unified arrows
+	ui.Shortcut(0, ui.KeyDown, func() { a.moveSelection(1) })
+	ui.Shortcut(0, ui.KeyUp, func() { a.moveSelection(-1) })
+	// Unified Action Panel (Cmd+K)
+	ui.Shortcut(ui.Cmd, ui.KeyK, func() {
+		if a.runningPluginID.Peek() != "" {
+			return
+		}
+		if a.actionOpen.Peek() {
+			a.closeActionPanel()
+		} else {
+			a.openActionPanel()
+		}
+	})
+	// Raycast Secondary Action (Cmd+Enter)
+	ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
+		if a.runningPluginID.Peek() != "" {
+			return
+		}
+		if a.actionOpen.Peek() {
+			a.executeSelectedAction()
+			return
+		}
+		a.executeSecondaryAt(a.selectedIdx.Peek())
+	})
+	// Tier-1 True Undo (Cmd+Z)
+	ui.Shortcut(ui.Cmd, ui.KeyZ, func() { a.performUndo() })
+	// Copy selected row primary value (Cmd+C)
+	ui.Shortcut(ui.Cmd, ui.KeyC, func() { a.copySelectedPrimary() })
+	// Delete selected Todo/Favorite with Tier-1 Undo (Cmd+Backspace)
+	ui.Shortcut(ui.Cmd, ui.KeyBackspace, func() {
+		if a.runningPluginID.Peek() != "" || a.actionOpen.Peek() {
+			return
+		}
+		a.deleteSelectedPrimary()
+	})
+	// Raw plain-text paste escape hatch (Cmd+Shift+V)
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyV, func() {
+		if a.runningPluginID.Peek() != "" {
+			return
+		}
+		a.handleRawPlainPaste()
+	})
+	// Cmd+R quick refresh for active tab
+	ui.Shortcut(ui.Cmd, ui.KeyR, func() { a.refreshActiveTabWithReceipt() })
+	// Cmd+1..9 direct jump / execution
+	numKeys := []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9}
+	for i, k := range numKeys {
+		slot := i
+		ui.Shortcut(ui.Cmd, k, func() {
+			if a.runningPluginID.Peek() != "" {
+				return
+			}
+			if a.actionOpen.Peek() {
+				a.triggerActionSlot(slot)
+				return
+			}
+			trig := a.currentTrigger()
+			if trig.Kind == TriggerSlash {
+				cmds := MatchSlashCommands(trig.Filter)
+				if slot < len(cmds) {
+					a.executeSlashCommand(cmds[slot])
+				}
+				return
+			}
+			if trig.Kind == TriggerAt {
+				targets := MatchAtTargets(trig.Filter, a.pluginList.Peek(), a.vaultProjects.Peek())
+				if slot < len(targets) {
+					a.applyAtTarget(targets[slot])
+				}
+				return
+			}
+			if intents := a.currentSmartIntents(); len(intents) > 0 {
+				if slot < len(intents) {
+					a.executeSmartIntent(intents[slot])
+				}
+				return
+			}
+			a.executePrimaryAt(slot)
+		})
+	}
+
+	// Root window container with native OS file drag-and-drop
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
@@ -784,37 +2399,42 @@ func (a *App) MainView() {
 	}).OnFileDrop(func(files []string) {
 		a.dragOver.Set(false)
 		if len(files) > 0 {
-			a.droppedPaths.Set(append([]string(nil), files...))
-			a.toast(fmt.Sprintf("已拖入 %d 个本地文件，可直接归档或加入待办", len(files)), false)
+			a.ReceiveDroppedFiles(files)
 		}
 	}).Children(func() {
-		// 1. Top Draggable Search Header
+		// 1. Frameless Integrated Super Input Header
 		a.renderHeader()
 
-		// 2. Mode Tab Bar (hidden while inside a running plugin to keep focus clean)
-		ui.Show(func() bool { return a.runningPluginID.Get() == "" }, func() {
+		// 2. Compact Attachment Tray (heavy files/images — max 2 rows, keeps input uncluttered)
+		ui.Show(func() bool {
+			return a.dragOver.Get() || a.hasHeavyChips()
+		}, func() {
+			a.renderAttachmentTray()
+		})
+
+		// 3. Non-Intrusive 5s Clipboard Suggestion (disappears immediately when user types)
+		ui.Show(func() bool {
+			return a.clipSuggestion.Get() != nil && strings.TrimSpace(a.query.Get()) == "" && len(a.chips.Get()) == 0
+		}, func() {
+			a.renderClipboardSuggestionBar()
+		})
+
+		// 4. Whisper-Quiet Borderless Segment Strip (hidden in plugin view or Compact empty root)
+		ui.Show(func() bool {
+			if a.runningPluginID.Get() != "" {
+				return false
+			}
+			if a.compactModeSig.Get() && a.tab.Get() == "apps" && strings.TrimSpace(a.query.Get()) == "" && len(a.chips.Get()) == 0 {
+				return false
+			}
+			return true
+		}, func() {
 			a.renderTabStrip()
 		})
 
-		// 3. Native File Drop Bar
-		ui.Show(func() bool { return a.dragOver.Get() || len(a.droppedPaths.Get()) > 0 }, func() {
-			a.renderDropBar()
-		})
+		hairline()
 
-		// 3b. In-App Update Ready / Available Banner
-		ui.Show(func() bool {
-			if a.updateBannerHide.Get() {
-				return false
-			}
-			st := a.updateState.Get().Status
-			return st == updater.StatusAvailable || st == updater.StatusDownloading || st == updater.StatusInstalled
-		}, func() {
-			a.renderUpdateBanner()
-		})
-
-		ui.Divider()
-
-		// 4. Main Scrollable Workspace
+		// 5. Main Scrollable Workspace (overlays for / slash, @ context, Smart Intents, or active module)
 		ui.ScrollView().Style(
 			s.Width(s.Fill),
 			s.Grow(1),
@@ -822,32 +2442,46 @@ func (a *App) MainView() {
 		).Children(func() {
 			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(12, 14),
-				s.Gap(10),
+				s.Padding(8, 12),
+				s.Gap(6),
 			).Children(func() {
 				ui.DynamicOn(func() string {
 					if pid := a.runningPluginID.Get(); pid != "" {
 						return "plugin:" + pid
 					}
+					trig := ParseInputTrigger(a.query.Get())
+					if trig.Kind == TriggerSlash {
+						return "overlay:slash"
+					}
+					if trig.Kind == TriggerAt {
+						return "overlay:at"
+					}
+					if len(a.chips.Get()) > 0 {
+						return "overlay:intents"
+					}
 					return "tab:" + a.tab.Get()
 				}, func(route string) {
-					if strings.HasPrefix(route, "plugin:") {
+					switch {
+					case strings.HasPrefix(route, "plugin:"):
 						pid := strings.TrimPrefix(route, "plugin:")
 						ui.Dynamic(func() { a.renderRunningPluginView(pid) })
-						return
-					}
-					switch strings.TrimPrefix(route, "tab:") {
-					case "files":
+					case route == "overlay:slash":
+						ui.Dynamic(a.renderSlashOverlay)
+					case route == "overlay:at":
+						ui.Dynamic(a.renderAtOverlay)
+					case route == "overlay:intents":
+						ui.Dynamic(a.renderSmartIntentsOverlay)
+					case route == "tab:files":
 						a.renderFilesView()
-					case "vault":
+					case route == "tab:vault":
 						ui.Dynamic(a.renderVaultView)
-					case "todo":
+					case route == "tab:todo":
 						ui.Dynamic(a.renderTodoView)
-					case "favorites":
+					case route == "tab:favorites":
 						ui.Dynamic(a.renderFavoritesView)
-					case "plugins":
+					case route == "tab:plugins":
 						ui.Dynamic(a.renderPluginsManagerView)
-					case "settings":
+					case route == "tab:settings":
 						ui.Dynamic(a.renderSettingsView)
 					default:
 						a.renderAppsView()
@@ -856,19 +2490,22 @@ func (a *App) MainView() {
 			})
 		})
 
-		ui.Divider()
+		hairline()
 
-		// 5. Compact Bottom Status & Mini Music Bar
+		// 6. Compact 30px Footer: Dynamic Island (1+1) + 3-Slot Keyboard Hint Bar
 		a.renderFooter()
 	})
+
+	// Unified Action Panel Dialog (Tab / Cmd+K)
+	a.renderActionPanelDialog()
 
 	// Lightbox image preview dialog for Todo image attachments
 	ui.Dialog(a.lightboxOpen, func(panel ui.Element) {
 		panel.Style(
 			s.Width(s.Px(540)),
 			s.MaxWidth(s.Percent(92)),
-			s.Background(s.Palette.Surface),
-			s.Radius(14),
+			s.Background(colorSurfaceElevated),
+			s.Radius(radiusWindow),
 			s.Padding(14),
 			s.BorderWidth(1),
 			s.BorderColor(s.Palette.BorderStrong),
@@ -881,13 +2518,13 @@ func (a *App) MainView() {
 						return "图片预览"
 					}
 					return lbl
-				}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
-				smallButton("关闭", false, false, func() { a.lightboxOpen.Set(false) })
+				}).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
+				flatButton("关闭 Esc", false, false, func() { a.lightboxOpen.Set(false) })
 			})
 			ui.Box().Style(
 				s.Width(s.Fill),
 				s.Height(s.Px(340)),
-				s.Radius(10),
+				s.Radius(radiusPopover),
 				s.Background(s.Palette.Background),
 				s.Align(s.Center),
 				s.Justify(s.Center),
@@ -905,71 +2542,337 @@ func (a *App) MainView() {
 	})
 }
 
-func (a *App) moveSelection(delta int) {
+func (a *App) dismissOpenDrawers() bool {
+	if a.fileRootsOpen.Peek() {
+		a.fileRootsOpen.Set(false)
+		return true
+	}
+	if a.vaultAddOpen.Peek() {
+		a.vaultAddOpen.Set(false)
+		return true
+	}
+	if a.vaultFileInOpen.Peek() {
+		a.vaultFileInOpen.Set(false)
+		return true
+	}
+	if a.favImportOpen.Peek() {
+		a.favImportOpen.Set(false)
+		return true
+	}
+	if a.pluginInstallOpen.Peek() {
+		a.pluginInstallOpen.Set(false)
+		return true
+	}
+	if a.todoAttachTodoID.Peek() != "" {
+		a.todoAttachTodoID.Set("")
+		return true
+	}
+	return false
+}
+
+func (a *App) hasHeavyChips() bool {
+	for _, ch := range a.chips.Get() {
+		if ch.Kind == "file" || ch.Kind == "image" {
+			return true
+		}
+	}
+	return false
+}
+
+// ==================== Super Input Header & Overlays ====================
+
+func (a *App) toggleHeaderTrigger(sigil string) {
 	if a.runningPluginID.Peek() != "" {
 		return
 	}
-	maxCount := 0
-	switch a.tab.Peek() {
-	case "apps":
-		maxCount = len(a.matchedCommands.Peek()) + len(a.appItems.Peek())
-	case "files":
-		maxCount = len(a.fileResult.Peek().Items)
+	cur := a.query.Peek()
+	trig := ParseInputTrigger(cur)
+	wantKind := TriggerSlash
+	if sigil == "@" {
+		wantKind = TriggerAt
 	}
-	if maxCount <= 0 {
+	if trig.Kind == wantKind {
+		a.query.Set(strings.TrimRight(trig.PrefixBefore, " "))
+		a.handleQueryChanged()
+	} else {
+		trimmed := strings.TrimSpace(cur)
+		if trimmed == "" {
+			a.query.Set(sigil)
+		} else {
+			a.query.Set(strings.TrimRight(cur, " ") + " " + sigil)
+		}
 		a.selectedIdx.Set(0)
-		return
 	}
-	next := (a.selectedIdx.Peek() + delta + maxCount) % maxCount
-	a.selectedIdx.Set(next)
+	if a.searchInputEl != nil {
+		a.searchInputEl.Focus()
+	}
 }
 
 func (a *App) renderHeader() {
 	ui.Row().DragWindow().Style(
 		s.Width(s.Fill),
-		s.Padding(12, 14, 8, 14),
-		s.Gap(8),
+		s.Padding(10, 10, 8, 10),
+		s.Gap(6),
 		s.Align(s.Center),
+		s.Background(s.Palette.Surface),
 	).Children(func() {
-		// Brand badge
-		ui.Row().Style(
-			s.Padding(5, 9),
-			s.Radius(9),
-			s.Background(s.Palette.Accent),
-			s.Align(s.Center),
-			s.Gap(5),
-			s.NoShrink(true),
-		).Children(func() {
-			ui.Text("MyBox").Style(s.FontSize(12.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.AccentText))
+		// Left minimal mode anchor (no thick solid blue MyBox block!)
+		ui.Dynamic(func() {
+			if pid := a.runningPluginID.Get(); pid != "" {
+				flatButton("← 返回", false, false, func() { a.runningPluginID.Set("") })
+				return
+			}
+			curTab := a.tab.Get()
+			if curTab != "apps" {
+				modeLbl := modeBadgeLabel(curTab)
+				contextChipEl(modeLbl, "mode", false, func() { a.switchTab("apps") })
+				return
+			}
+			// Quiet 22x22 monochrome monogram
+			ui.Box().Style(
+				s.Width(s.Px(22)),
+				s.Height(s.Px(22)),
+				s.Radius(radiusButton),
+				s.Background(colorChipNeutralBg),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Text("M").Style(s.FontSize(11.5), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+			})
 		})
 
-		// Unified Command Search Field
-		sf := ui.SearchField(a.query).
+		// Inline semantic chips (@plugin, @project, url, share)
+		ui.Dynamic(func() {
+			chips := a.chips.Get()
+			armed := a.armedChipID.Get()
+			for _, ch := range chips {
+				if ch.Kind == "file" || ch.Kind == "image" {
+					continue // Heavy attachments live cleanly in the Attachment Tray below
+				}
+				c := ch
+				contextChipEl(c.Label, c.Kind, armed == c.ID, func() {
+					a.removeContextChip(c.ID)
+				})
+			}
+		})
+
+		// Hero Super Input (frameless TextInput.Search so OnTextKey owns deterministic Esc priority)
+		var sf *ui.TextInputElement
+		sf = ui.TextInput(a.query).
+			Search().
 			Placeholder(a.searchPlaceholder).
+			ReadOnly(func() bool { return a.runningPluginID.Get() != "" }).
 			OnChange(func() { a.handleQueryChanged() }).
-			OnSubmit(func() { a.handleQuerySubmit() })
-		sf.Label("全局搜索框").Style(s.Grow(1), s.MinWidth(s.Px(120)))
+			OnSubmit(func() { a.handleQuerySubmit() }).
+			OnPaste(func(text string) bool { return a.handlePasteText(text) }).
+			OnTextKey(func(k ui.TextKey) bool {
+				if sf != nil && sf.Composing() {
+					return false
+				}
+				switch k.Key {
+				case ui.KeyEscape:
+					if k.Mods == ui.Cmd {
+						a.popToRoot()
+						return true
+					}
+					if k.Mods == 0 {
+						a.handleEscapeKey()
+						return true
+					}
+					return false
+				case ui.KeyTab:
+					a.handleTabKey()
+					return true
+				case ui.KeyDown:
+					a.moveSelection(1)
+					return true
+				case ui.KeyUp:
+					a.moveSelection(-1)
+					return true
+				case ui.KeyBackspace:
+					if k.Mods == ui.Cmd && a.query.Peek() == "" && a.runningPluginID.Peek() == "" {
+						if a.deleteSelectedPrimary() {
+							return true
+						}
+					}
+					if k.Mods == 0 && a.query.Peek() == "" {
+						if a.handleChipBackspace() {
+							return true
+						}
+						if a.tab.Peek() != "apps" {
+							a.switchTab("apps")
+							return true
+						}
+					}
+					return false
+				case ui.KeyZ:
+					if k.Mods == ui.Cmd && a.query.Peek() == "" && a.hasAppUndo() {
+						a.performUndo()
+						return true
+					}
+					return false
+				case ui.KeyC:
+					if k.Mods == ui.Cmd && a.runningPluginID.Peek() == "" && sf != nil {
+						st, en := sf.TextSelection()
+						if st == en && a.copySelectedPrimary() {
+							return true
+						}
+					}
+					return false
+				case ui.KeyV:
+					if k.Mods == ui.Cmd && a.svc.Todo != nil && a.runningPluginID.Peek() == "" {
+						snap := a.svc.Todo.PeekClipboard()
+						if !snap.Concealed && (snap.Kind == "image" || snap.Kind == "files") {
+							a.handlePasteRichClipboard()
+							return true
+						}
+					}
+					return false
+				default:
+					a.unarmChip()
+					return false
+				}
+			})
+		sf.AutoFocus().Label("全局搜索框").Style(
+			s.Grow(1),
+			s.MinWidth(s.Px(90)),
+			s.FontSize(14.5),
+			s.Padding(6, 10),
+		)
+		a.searchInputEl = sf
 
-		// Pin button
-		ui.Dynamic(func() {
-			p := a.pinned.Get()
-			lbl := "固定"
-			if p {
-				lbl = "已固定"
-			}
-			chipButton(lbl, p, a.togglePinned)
+		// Inline clear button when query is non-empty
+		ui.Show(func() bool { return a.query.Get() != "" && a.runningPluginID.Get() == "" }, func() {
+			flatButton("×", false, false, func() {
+				a.query.Set("")
+				a.handleQueryChanged()
+				if a.searchInputEl != nil {
+					a.searchInputEl.Focus()
+				}
+			})
 		})
 
-		// Theme toggle button
+		// Quiet right controls: / & @ clickable discoverability hints + Pin & Theme
+		ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			ui.Dynamic(func() {
+				if a.runningPluginID.Get() != "" {
+					return
+				}
+				trigKind := ParseInputTrigger(a.query.Get()).Kind
+				ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+					flatButton("/", trigKind == TriggerSlash, false, func() {
+						a.toggleHeaderTrigger("/")
+					})
+					flatButton("@", trigKind == TriggerAt, false, func() {
+						a.toggleHeaderTrigger("@")
+					})
+				})
+			})
+			ui.Dynamic(func() {
+				p := a.pinned.Get()
+				lbl := "固定"
+				if p {
+					lbl = "已固定"
+				}
+				flatButton(lbl, p, false, a.togglePinned)
+			})
+			ui.Dynamic(func() {
+				m := a.themeMode.Get()
+				lbl := "自动"
+				if m == "light" {
+					lbl = "浅色"
+				} else if m == "dark" {
+					lbl = "深色"
+				}
+				flatButton(lbl, false, false, a.cycleTheme)
+			})
+		})
+	})
+}
+
+func modeBadgeLabel(tab string) string {
+	switch tab {
+	case "files":
+		return "/file"
+	case "vault":
+		return "/vault"
+	case "todo":
+		return "/todo"
+	case "favorites":
+		return "/fav"
+	case "plugins":
+		return "/plugins"
+	case "settings":
+		return "/settings"
+	default:
+		return ""
+	}
+}
+
+func (a *App) renderAttachmentTray() {
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(6, 12),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1, 0, 0, 0),
+		s.BorderColor(colorHairline),
+		s.Gap(6),
+		s.Wrap(true),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+	).Children(func() {
 		ui.Dynamic(func() {
-			m := a.themeMode.Get()
-			lbl := "自动"
-			if m == "light" {
-				lbl = "浅色"
-			} else if m == "dark" {
-				lbl = "深色"
+			if a.dragOver.Get() {
+				ui.Text("松手加入上下文胶囊 · 自动推荐归档为新版本或加入待办").Style(
+					s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent),
+				)
+				return
 			}
-			chipButton(lbl, false, a.cycleTheme)
+			chips := a.chips.Get()
+			armed := a.armedChipID.Get()
+			ui.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center), s.Grow(1)).Children(func() {
+				for _, ch := range chips {
+					if ch.Kind != "file" && ch.Kind != "image" {
+						continue
+					}
+					c := ch
+					contextChipEl(c.Label, c.Kind, armed == c.ID, func() {
+						a.removeContextChip(c.ID)
+					})
+				}
+			})
+			flatButton("清空", false, false, a.clearContextChips)
+		})
+	})
+}
+
+func (a *App) renderClipboardSuggestionBar() {
+	ui.Dynamic(func() {
+		snap := a.clipSuggestion.Get()
+		if snap == nil {
+			return
+		}
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(6, 12),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1, 0, 0, 0),
+			s.BorderColor(colorHairline),
+			s.Justify(s.SpaceBetween),
+			s.Align(s.Center),
+			s.Gap(8),
+		).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+				statusDot(s.Palette.Accent)
+				ui.Text("剪贴板检测到："+snap.Label+"（直接打字自动忽略）").Style(
+					s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
+				)
+			})
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				flatButton("设为上下文", true, false, a.acceptClipboardSuggestion)
+				flatButton("忽略", false, false, a.dismissClipboardSuggestion)
+			})
 		})
 	})
 }
@@ -977,155 +2880,303 @@ func (a *App) renderHeader() {
 func (a *App) renderTabStrip() {
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Padding(0, 14, 10, 14),
-		s.Gap(6),
+		s.Padding(4, 12, 6, 12),
+		s.Gap(3),
 		s.Wrap(true),
 		s.Align(s.Center),
+		s.Background(s.Palette.Surface),
 	).Children(func() {
 		ui.Dynamic(func() {
 			cur := a.tab.Get()
 			todoCnt := a.todoSummary.Get().TodoCount
 			favRes := a.favResult.Get()
-
-			todoLbl := "待办"
-			if todoCnt > 0 {
-				todoLbl = fmt.Sprintf("待办 %d", todoCnt)
-			}
-			favLbl := "收藏"
-			if favRes.StaleCount > 0 {
-				favLbl = fmt.Sprintf("收藏 %d!", favRes.StaleCount)
-			} else if favRes.UnreadCount > 0 {
-				favLbl = fmt.Sprintf("收藏 %d", favRes.UnreadCount)
-			}
-
 			upSt := a.updateState.Get().Status
-			settingsLbl := "设置"
-			if upSt == updater.StatusAvailable || upSt == updater.StatusInstalled {
-				settingsLbl = "设置 ↑"
+
+			todoCountStr := ""
+			if todoCnt > 0 {
+				todoCountStr = fmt.Sprintf("%d", todoCnt)
 			}
+			favCountStr := ""
+			favAlert := false
+			if favRes.StaleCount > 0 {
+				favCountStr = fmt.Sprintf("%d", favRes.StaleCount)
+				favAlert = true
+			} else if favRes.UnreadCount > 0 {
+				favCountStr = fmt.Sprintf("%d", favRes.UnreadCount)
+			}
+			settingsAlert := upSt == updater.StatusAvailable || upSt == updater.StatusInstalled
 
 			tabs := []struct {
 				id    string
 				label string
+				count string
+				alert bool
 			}{
-				{"apps", "应用启动"},
-				{"files", "文件搜索"},
-				{"vault", "部门归档"},
-				{"todo", todoLbl},
-				{"favorites", favLbl},
-				{"plugins", "JS 插件"},
-				{"settings", settingsLbl},
+				{"apps", "应用启动", "", false},
+				{"files", "文件搜索", "", false},
+				{"vault", "部门归档", "", false},
+				{"todo", "待办", todoCountStr, false},
+				{"favorites", "收藏", favCountStr, favAlert},
+				{"plugins", "JS 插件", "", false},
+				{"settings", "设置", "", settingsAlert},
 			}
 			for _, t := range tabs {
 				tid := t.id
-				chipButton(t.label, cur == tid, func() { a.switchTab(tid) })
+				segmentTab(t.label, t.count, cur == tid, t.alert, func() { a.switchTab(tid) })
 			}
 		})
 	})
 }
 
-func (a *App) renderDropBar() {
-	ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(9, 12),
-			s.Radius(10),
-			s.Background(colorDropBg),
-			s.BorderWidth(1),
-			s.BorderColor(colorDropBorder),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Wrap(true),
-			s.Gap(8),
-		).Children(func() {
-			ui.Dynamic(func() {
-				if a.dragOver.Get() {
-					ui.Text("松开鼠标即可接收本地文件（支持一键归档到部门项目或加入待办）").Style(
-						s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent),
-					)
-					return
-				}
-				paths := a.droppedPaths.Get()
-				if len(paths) == 0 {
-					return
-				}
-				first := filepath.Base(paths[0])
-				summary := fmt.Sprintf("已拖入：%s", first)
-				if len(paths) > 1 {
-					summary = fmt.Sprintf("已拖入 %d 个文件（%s 等）", len(paths), first)
-				}
-				ui.Text(summary).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-					smallButton("归档到部门项目", true, false, func() {
-						a.vaultSourceInput.Set(paths[0])
-						a.vaultFileInOpen.Set(true)
-						a.suggestVaultForCurrent()
-						a.droppedPaths.Set(nil)
-						a.switchTab("vault")
+func (a *App) renderSlashOverlay() {
+	trig := ParseInputTrigger(a.query.Get())
+	cmds := MatchSlashCommands(trig.Filter)
+	sectionHeader("斜杠指令 · 支持中英文与拼音首字母（如 /wj /gd /db）", fmt.Sprintf("%d 条", len(cmds)))
+	if len(cmds) == 0 {
+		emptyStateWithHint("未匹配到斜杠指令", "试试 /file、/vault、/todo、/fav、/plugins、/update 或按 Esc 返回")
+		return
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+		for i, c := range cmds {
+			cmd := c
+			rowIdx := i
+			ui.DynamicOn(func() bool { return a.selectedIdx.Get() == rowIdx }, func(active bool) {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(8, 10),
+					flatRowAttr(active),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(10),
+					s.Cursor(s.CursorPointer),
+				).OnClick(func() { a.executeSlashCommand(cmd) }).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+						ui.Text(cmd.Command).Style(
+							s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent),
+							s.Width(s.Px(74)), s.NoShrink(true),
+						)
+						ui.Column().Style(s.Gap(1), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+							ui.Text(cmd.Title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
+							ui.Text(cmd.Subtitle).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+						})
 					})
-					smallButton("全部加入待办", false, false, func() {
-						a.addPathsToTodo(paths)
-						a.droppedPaths.Set(nil)
-					})
-					smallButton("清除", false, false, func() {
-						a.droppedPaths.Set(nil)
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						if len(cmd.Aliases) > 0 {
+							subtleMeta("/" + cmd.Aliases[0])
+						}
+						if active {
+							keycap("↵", true)
+						} else if rowIdx < 9 {
+							keycap(fmt.Sprintf("⌘%d", rowIdx+1), false)
+						}
 					})
 				})
 			})
-		})
+		}
 	})
 }
 
-func (a *App) renderUpdateBanner() {
-	ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(8, 12),
-			s.Radius(10),
-			s.Background(colorDropBg),
-			s.BorderWidth(1),
-			s.BorderColor(colorDropBorder),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Wrap(true),
-			s.Gap(8),
-		).Children(func() {
-			ui.Dynamic(func() {
-				up := a.updateState.Get()
-				msg := up.Message
-				if msg == "" {
-					msg = fmt.Sprintf("发现新版本 v%s", up.LatestVersion)
-				}
-				ui.Text(msg).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(s.Px(140)))
-				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-					switch up.Status {
-					case updater.StatusAvailable:
-						if up.AutoUpdateReady {
-							smallButton("立即更新", true, false, func() {
-								if a.svc.Updater != nil {
-									a.svc.Updater.InstallAsync()
-								}
-							})
-						} else {
-							smallButton("前往下载", true, false, func() {
-								if a.svc.Updater != nil {
-									_ = a.svc.Updater.OpenReleasesPage()
-								}
-							})
+func (a *App) renderAtOverlay() {
+	trig := ParseInputTrigger(a.query.Get())
+	targets := MatchAtTargets(trig.Filter, a.pluginList.Get(), a.vaultProjects.Get())
+	sectionHeader("@ 唤起插件或绑定部门项目（支持拼音如 @bz / @bq / @gw）", fmt.Sprintf("%d 项", len(targets)))
+	if len(targets) == 0 {
+		emptyStateWithHint("未匹配到插件或部门项目", "试试输入 @bz（B 站音乐）、@bq（速记便签）或部门项目名称")
+		return
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+		for i, t := range targets {
+			tgt := t
+			rowIdx := i
+			ui.DynamicOn(func() bool { return a.selectedIdx.Get() == rowIdx }, func(active bool) {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(8, 10),
+					flatRowAttr(active),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(10),
+					s.Cursor(s.CursorPointer),
+				).OnClick(func() { a.applyAtTarget(tgt) }).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+						kindLbl := "插件"
+						accent := true
+						if tgt.Kind == "project" {
+							kindLbl = "项目"
+							accent = false
 						}
-						smallButton("查看详情", false, false, func() {
-							a.switchTab("settings")
+						a.avatarOrImage("", 26, radiusButton, tgt.Label, accent)
+						ui.Column().Style(s.Gap(1), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+							ui.Text("@"+tgt.Label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true))
+							ui.Text(tgt.Subtitle).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
 						})
-						smallButton("稍后", false, false, func() {
-							a.updateBannerHide.Set(true)
-						})
-					case updater.StatusDownloading:
-						pillTag(fmt.Sprintf("%.0f%%", up.Progress*100), true)
-					case updater.StatusInstalled:
-						smallButton("立即重启升级", true, false, func() {
-							if a.svc.Updater != nil {
-								a.svc.Updater.Relaunch()
+						subtleMeta(kindLbl)
+					})
+					if active {
+						keycap("↵", true)
+					} else if rowIdx < 9 {
+						keycap(fmt.Sprintf("⌘%d", rowIdx+1), false)
+					}
+				})
+			})
+		}
+	})
+}
+
+func (a *App) renderSmartIntentsOverlay() {
+	var suggestFn func(projectID, sourcePath string) (vault.VersionSuggestion, error)
+	if a.svc.Vault != nil {
+		suggestFn = a.svc.Vault.SuggestVersion
+	}
+	intents := BuildSmartIntents(a.chips.Get(), a.query.Get(), a.vaultProjects.Get(), suggestFn)
+	sectionHeader("上下文智能推荐 · 按回车直接执行（Backspace 删胶囊）", fmt.Sprintf("%d 项", len(intents)))
+	if len(intents) == 0 {
+		emptyStateWithHint("已挂载上下文", "输入关键词或按 Esc 清空胶囊")
+		return
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+		for i, in := range intents {
+			intent := in
+			rowIdx := i
+			ui.DynamicOn(func() bool { return a.selectedIdx.Get() == rowIdx }, func(active bool) {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(9, 10),
+					flatRowAttr(active),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(10),
+					s.Cursor(s.CursorPointer),
+				).OnClick(func() { a.executeSmartIntent(intent) }).Children(func() {
+					ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+						ui.Text(intent.Title).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
+						ui.Text(intent.Subtitle).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+					})
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						if intent.Badge != "" {
+							subtleMeta(intent.Badge)
+						}
+						if active {
+							keycap("↵", true)
+						} else if rowIdx < 9 {
+							keycap(fmt.Sprintf("⌘%d", rowIdx+1), false)
+						}
+					})
+				})
+			})
+		}
+	})
+}
+
+// ==================== Unified Action Panel Dialog ====================
+
+func (a *App) renderActionPanelDialog() {
+	ui.Dialog(a.actionOpen, func(panel ui.Element) {
+		// Dialog-scoped shortcuts (MyGo modal layer isolates root shortcuts).
+		ui.Shortcut(0, ui.KeyDown, func() { a.moveSelection(1) })
+		ui.Shortcut(0, ui.KeyUp, func() { a.moveSelection(-1) })
+		ui.Shortcut(0, ui.KeyTab, func() { a.closeActionPanel() })
+		ui.Shortcut(ui.Cmd, ui.KeyK, func() { a.closeActionPanel() })
+		ui.Shortcut(ui.Cmd, ui.KeyEnter, func() { a.executeSelectedAction() })
+		numKeys := []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9}
+		for i, k := range numKeys {
+			slot := i
+			ui.Shortcut(ui.Cmd, k, func() { a.triggerActionSlot(slot) })
+		}
+
+		panel.Style(
+			s.Width(s.Px(380)),
+			s.MaxWidth(s.Percent(92)),
+			s.Background(colorSurfaceElevated),
+			s.Radius(radiusPopover),
+			s.Padding(10),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.BorderStrong),
+		)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+				ui.Text("动作面板").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				subtleMeta("↑↓ 选择 · ↵ 执行 · Esc 关闭")
+			})
+
+			var aq *ui.TextInputElement
+			aq = ui.SearchField(a.actionQuery).
+				Placeholder("筛选动作（支持拼音）…").
+				OnChange(func() { a.actionIdx.Set(0) }).
+				OnSubmit(func() { a.executeSelectedAction() }).
+				OnTextKey(func(k ui.TextKey) bool {
+					if aq != nil && aq.Composing() {
+						return false
+					}
+					switch k.Key {
+					case ui.KeyDown:
+						a.moveSelection(1)
+						return true
+					case ui.KeyUp:
+						a.moveSelection(-1)
+						return true
+					case ui.KeyTab:
+						a.closeActionPanel()
+						return true
+					case ui.KeyK:
+						if k.Mods == ui.Cmd {
+							a.closeActionPanel()
+							return true
+						}
+					case ui.KeyEnter:
+						if k.Mods == ui.Cmd {
+							a.executeSelectedAction()
+							return true
+						}
+					case ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9:
+						if k.Mods == ui.Cmd {
+							a.triggerActionSlot(int(k.Key - ui.Key1))
+							return true
+						}
+					}
+					return false
+				})
+			aq.AutoFocus().Label("筛选动作").Style(s.Width(s.Fill))
+
+			hairline()
+
+			ui.Dynamic(func() {
+				acts := FilterActionItems(a.currentActions(), a.actionQuery.Get())
+				armedID := a.actionConfirmID.Get()
+				if len(acts) == 0 {
+					emptyStateWithHint("无匹配动作", "按 Esc 返回")
+					return
+				}
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					for i, ac := range acts {
+						act := ac
+						rowIdx := i
+						isArmed := armedID == act.ID
+						ui.DynamicOn(func() bool { return a.actionIdx.Get() == rowIdx }, func(active bool) {
+							rowAttr := flatRowAttr(active)
+							txtColor := s.Palette.Text
+							lbl := act.Label
+							if act.Danger {
+								txtColor = s.Palette.Danger
 							}
+							if isArmed {
+								rowAttr = s.Of(s.Background(colorChipArmedBg), s.BorderWidth(1), s.BorderColor(colorChipArmedBorder), s.Radius(radiusRow))
+								lbl = "确认" + act.Label + "？再按 ↵ 执行"
+							}
+							ui.Row().Style(
+								s.Width(s.Fill),
+								s.Padding(7, 10),
+								rowAttr,
+								s.Align(s.Center),
+								s.Justify(s.SpaceBetween),
+								s.Gap(8),
+								s.Cursor(s.CursorPointer),
+							).OnClick(func() { a.triggerActionItem(act) }).Children(func() {
+								ui.Text(lbl).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(txtColor), s.SingleLine(true), s.Ellipsis("…"))
+								if act.Shortcut != "" {
+									keycap(act.Shortcut, active)
+								}
+							})
 						})
 					}
 				})
@@ -1134,78 +3185,227 @@ func (a *App) renderUpdateBanner() {
 	})
 }
 
-func (a *App) addPathsToTodo(paths []string) {
-	if a.svc.Todo == nil || len(paths) == 0 {
-		return
+// ==================== Dynamic Island Footer (1+1 Arbitration + 3-Slot Hints) ====================
+
+func (a *App) buildIslandInput() IslandInput {
+	_ = a.islandTick.Get()
+	a.islandMu.Lock()
+	receiptAt := a.receiptAt
+	musicPausedAt := a.musicPausedAt
+	indexDoneAt := a.indexDoneAt
+	a.islandMu.Unlock()
+	return IslandInput{
+		Music:         a.musicState.Get(),
+		MusicPausedAt: musicPausedAt,
+		IndexStats:    a.fileResult.Get().Stats,
+		IndexDoneAt:   indexDoneAt,
+		Update:        a.updateState.Get(),
+		ReceiptText:   a.receiptText.Get(),
+		ReceiptAt:     receiptAt,
+		ErrorText:     a.islandError.Get(),
+		Now:           time.Now(),
 	}
-	atts := make([]todo.AttachmentInput, 0, len(paths))
-	for _, p := range paths {
-		atts = append(atts, todo.AttachmentInput{
-			Kind:   "file",
-			Target: p,
-			Label:  filepath.Base(p),
-		})
+}
+
+func (a *App) handleIslandClick(action string) {
+	switch action {
+	case IslandActionMusic:
+		if a.svc.Plugins != nil {
+			_, _ = a.svc.Plugins.CreateFloatingWindow("bili-music", plugins.FloatingWindowOptions{
+				ID:          "bili-music-mini",
+				Kind:        "music",
+				Title:       "B 站音乐 · 迷你悬浮窗",
+				Width:       360,
+				Height:      148,
+				AlwaysOnTop: true,
+			})
+		}
+	case IslandActionFiles:
+		a.switchTab("files")
+	case IslandActionSettings:
+		a.switchTab("settings")
+	case IslandActionRelaunch:
+		if a.svc.Updater != nil {
+			a.svc.Updater.Relaunch()
+		}
+	case IslandActionError:
+		a.islandError.Set("")
+		a.ctxMu.RLock()
+		ctx := a.uiCtx
+		a.ctxMu.RUnlock()
+		if ctx != nil {
+			ctx.CloseToast("mybox-status")
+		}
 	}
-	title := "处理文件：" + filepath.Base(paths[0])
-	if len(paths) > 1 {
-		title = fmt.Sprintf("处理 %d 个文件（%s 等）", len(paths), filepath.Base(paths[0]))
+}
+
+func (a *App) primaryHintLabel() string {
+	if a.actionOpen.Get() {
+		return "执行动作"
 	}
-	if _, err := a.svc.Todo.QuickAdd(todo.QuickAddRequest{
-		Title:       title,
-		SourceType:  "drop",
-		Attachments: atts,
-	}); err != nil {
-		a.toast("加入待办失败："+err.Error(), true)
-		return
+	if trig := ParseInputTrigger(a.query.Get()); trig.Kind == TriggerSlash {
+		return "进入模块"
+	} else if trig.Kind == TriggerAt {
+		return "绑定上下文"
 	}
-	a.refreshTodo()
-	a.switchTab("todo")
-	a.toast("已将拖入文件加入待办", false)
+	if len(a.chips.Get()) > 0 {
+		return "一键执行"
+	}
+	switch a.tab.Get() {
+	case "files":
+		return "打开文件"
+	case "vault":
+		return "打开当前版"
+	case "todo":
+		if len(a.todoSummary.Get().Items) == 0 && strings.TrimSpace(a.query.Get()) != "" {
+			return "新建待办"
+		}
+		return "勾选完成"
+	case "favorites":
+		return "打开原页"
+	case "plugins":
+		return "打开插件"
+	case "settings":
+		return "应用设置"
+	default:
+		return "启动"
+	}
 }
 
 func (a *App) renderFooter() {
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Padding(7, 14),
+		s.Padding(6, 10),
 		s.Align(s.Center),
 		s.Justify(s.SpaceBetween),
-		s.Wrap(true),
 		s.Gap(8),
+		s.Background(s.Palette.Surface),
 	).Children(func() {
-		ui.Dynamic(func() {
-			sc := a.settingsView.Get().Config.Shortcut
-			if sc == "" {
-				sc = "Alt+Space"
-			}
-			hint := fmt.Sprintf("%s 唤起 · ↑↓ 选择 · Enter 打开 · Esc 返回", sc)
-			ui.Text(hint).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
-		})
-
-		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+		// Left: Apple Dynamic Island-style Concurrency Status Island (strictly 1 Primary + 1 Secondary + N).
+		// Flex-shrinks and ellipsizes gracefully on 390px narrow windows so it never collides with right hints.
+		ui.Row().Style(
+			s.Grow(1),
+			s.MinWidth(s.Px(0)),
+			s.Overflow(s.Clip),
+			s.Align(s.Center),
+			s.Gap(6),
+		).Children(func() {
 			ui.Dynamic(func() {
-				ms := a.musicState.Get()
-				if len(ms.Queue) > 0 && ms.Index >= 0 && ms.Index < len(ms.Queue) {
-					tr := ms.Queue[ms.Index]
-					prefix := "♪ "
-					if ms.Playing {
-						prefix = "▶ "
+				iv := ArbitrateIsland(a.buildIslandInput())
+				if iv.IsEmpty() {
+					sc := a.settingsView.Get().Config.Shortcut
+					if sc == "" {
+						sc = "Alt+Space"
 					}
-					smallButton(prefix+truncateRunes(tr.Title, 14), false, false, func() {
-						if a.svc.Plugins != nil {
-							_, _ = a.svc.Plugins.CreateFloatingWindow("bili-music", plugins.FloatingWindowOptions{
-								ID:          "bili-music-mini",
-								Kind:        "music",
-								Title:       "B 站音乐 · 迷你悬浮窗",
-								Width:       360,
-								Height:      146,
-								AlwaysOnTop: true,
-							})
-						}
-					})
+					ui.Text(sc+" 唤起 · 敲 / 切模块 · 敲 @ 唤插件").Style(
+						s.FontSize(11),
+						s.TextColor(colorTextSubtle),
+						s.FontFeatures("tnum"),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+						s.MinWidth(s.Px(0)),
+					)
+					return
+				}
+				if iv.Primary != nil {
+					a.renderIslandPill(*iv.Primary, false)
+				}
+				if iv.Secondary != nil {
+					a.renderIslandPill(*iv.Secondary, true)
+				}
+				if iv.ExtraCount > 0 {
+					subtleMeta(fmt.Sprintf("+%d", iv.ExtraCount))
 				}
 			})
-			pillTag("原生 UI · 零 WebView", true)
 		})
+
+		// Right: Fixed Keyboard Hint Bar (Linear / Raycast style; swaps cleanly inside plugins).
+		ui.Dynamic(func() {
+			if a.runningPluginID.Get() != "" {
+				ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true), s.Cursor(s.CursorPointer)).
+					OnClick(func() { a.runningPluginID.Set("") }).
+					Children(func() {
+						subtleMeta("返回主面板")
+						keycap("Esc", false)
+					})
+				return
+			}
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Dynamic(func() {
+					lbl := a.primaryHintLabel()
+					ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+						subtleMeta(lbl)
+						keycap("↵", false)
+					})
+				})
+				ui.Row().Style(s.Gap(4), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+					OnClick(func() { a.openActionPanel() }).
+					Children(func() {
+						subtleMeta("更多动作")
+						keycap("Tab", false)
+						keycap("⌘K", false)
+					})
+			})
+		})
+	})
+}
+
+func (a *App) renderIslandPill(p IslandPill, compact bool) {
+	bg := colorChipNeutralBg
+	fg := s.Palette.Text
+	dotColor := s.Palette.TextMuted
+	switch p.Tone {
+	case IslandTonePurple:
+		bg = colorReceiptPurpleBg
+		fg = colorReceiptPurple
+		dotColor = colorReceiptPurple
+	case IslandToneAccent:
+		bg = colorChipModeBg
+		fg = s.Palette.Accent
+		dotColor = s.Palette.Accent
+	case IslandToneDanger:
+		bg = colorDangerSoftBg
+		fg = s.Palette.Danger
+		dotColor = s.Palette.Danger
+	case IslandToneAmber:
+		bg = colorChipNeutralBg
+		fg = colorAmberText
+		dotColor = colorAmberText
+	}
+	text := p.Label
+	if compact {
+		text = p.Meta
+	} else if p.Meta != "" {
+		if text != "" {
+			text = text + " · " + p.Meta
+		} else {
+			text = p.Meta
+		}
+	}
+	shrinkAttr := s.Of(s.NoShrink(true))
+	if !compact {
+		shrinkAttr = s.Of(s.Shrink(1), s.MinWidth(s.Px(0)), s.Overflow(s.Clip))
+	}
+	row := ui.Row().Style(
+		s.Padding(2, 8),
+		s.Radius(radiusButton),
+		s.Background(bg),
+		s.Align(s.Center),
+		s.Gap(5),
+		shrinkAttr,
+		s.Cursor(s.CursorPointer),
+	).OnClick(func() { a.handleIslandClick(p.ClickAction) })
+	row.Children(func() {
+		statusDot(dotColor)
+		ui.Text(truncateRunes(text, 28)).Style(
+			s.FontSize(11),
+			s.FontWeight(s.Medium),
+			s.TextColor(fg),
+			s.FontFeatures("tnum"),
+			s.SingleLine(true),
+			s.Ellipsis("…"),
+			s.MinWidth(s.Px(0)),
+		)
 	})
 }
 

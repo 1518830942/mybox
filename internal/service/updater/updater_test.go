@@ -110,13 +110,26 @@ func TestUpdaterUpToDateRollbackAndError(t *testing.T) {
 }
 
 func TestCompareSemver(t *testing.T) {
+	if compareSemver("3.0.0", "2.2.0") != 1 {
+		t.Fatal("expected 3.0.0 > 2.2.0")
+	}
 	if compareSemver("2.2.0", "2.1.0") != 1 {
 		t.Fatal("expected 2.2.0 > 2.1.0")
 	}
-	if compareSemver("v2.2.0", "2.2.0") != 0 {
-		t.Fatal("expected v2.2.0 == 2.2.0")
+	if compareSemver("v3.0.0", "3.0.0") != 0 {
+		t.Fatal("expected v3.0.0 == 3.0.0")
 	}
 	if compareSemver("2.1.9", "2.2.0") != -1 {
 		t.Fatal("expected 2.1.9 < 2.2.0")
+	}
+}
+
+func TestDefaultVersionIsV3(t *testing.T) {
+	if DefaultVersion != "3.0.0" {
+		t.Fatalf("expected DefaultVersion 3.0.0, got %q", DefaultVersion)
+	}
+	svc := New(Options{Backend: &fakeBackend{}})
+	if got := svc.State().CurrentVersion; got != "3.0.0" {
+		t.Fatalf("expected fallback CurrentVersion 3.0.0, got %q", got)
 	}
 }

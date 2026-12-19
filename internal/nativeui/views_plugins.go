@@ -16,7 +16,7 @@ func (a *App) openPlugin(pluginID, featureCode, payload string) {
 		return
 	}
 	a.runningPluginID.Set(pluginID)
-	a.pluginBusy.Set(true)
+	seq := a.beginPluginBusy()
 	a.pluginView.Set(plugins.PluginView{
 		Title:  pluginID,
 		Status: "正在加载插件…",
@@ -25,7 +25,7 @@ func (a *App) openPlugin(pluginID, featureCode, payload string) {
 	go func() {
 		view, err := a.svc.Plugins.EnterPlugin(pluginID, featureCode, payload)
 		a.postUI(func() {
-			a.pluginBusy.Set(false)
+			a.endPluginBusy(seq)
 			if err != nil {
 				a.toast("打开插件失败："+err.Error(), true)
 				a.runningPluginID.Set("")
@@ -46,11 +46,11 @@ func (a *App) dispatchPluginSearch(pluginID, q string) {
 	if a.svc.Plugins == nil {
 		return
 	}
-	a.pluginBusy.Set(true)
+	seq := a.beginPluginBusy()
 	go func() {
 		view, err := a.svc.Plugins.DispatchSearch(pluginID, q)
 		a.postUI(func() {
-			a.pluginBusy.Set(false)
+			a.endPluginBusy(seq)
 			if err != nil {
 				a.toast("搜索失败："+err.Error(), true)
 				return
@@ -79,6 +79,9 @@ func (a *App) dispatchPluginAction(pluginID, actionID, itemID, value string) {
 				a.pluginEditorInput.Set(view.Editor.Value)
 			}
 			a.refreshPlugins()
+			if status := strings.TrimSpace(view.Status); status != "" {
+				a.showReceipt(status)
+			}
 		})
 	}()
 }
@@ -99,26 +102,44 @@ func (a *App) dispatchPluginInput(pluginID, value string) {
 }
 
 func (a *App) renderPluginsManagerView() {
-	list := a.pluginList.Get()
+	// Track reactive dependencies while using App.filteredPlugins() for single-source filtering.
+	_ = a.pluginList.Get()
+	_ = a.query.Get()
 	wins := a.floatingList.Get()
 	installOpen := a.pluginInstallOpen.Get()
-	q := strings.ToLower(strings.TrimSpace(a.query.Get()))
 
-	// Top toolbar
-	ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-		ui.Column().Style(s.Gap(2)).Children(func() {
-			ui.Text("JS 插件中心（原生渲染 · 零 WebView）").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Text("内置纯 Go JS 引擎，兼容 uTools 触发词、独立数据存储与原生置顶悬浮窗").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+	// Clean header row
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Padding(2, 4),
+		s.Justify(s.SpaceBetween),
+		s.Align(s.Center),
+		s.Wrap(true),
+		s.Gap(8),
+	).Children(func() {
+		ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(180))).Children(func() {
+			ui.Text("JS 插件中心").Style(
+				s.FontSize(13.5),
+				s.FontWeight(s.Semibold),
+				s.TextColor(s.Palette.Text),
+				s.SingleLine(true),
+			)
+			ui.Text("内置扩展与本地插件 · 随时敲 @ 即可唤起").Style(
+				s.FontSize(11.5),
+				s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true),
+				s.Ellipsis("…"),
+			)
 		})
-		ui.Row().Style(s.Gap(6)).Children(func() {
-			smallButton("+ 安装本地插件", true, false, func() {
+		ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			flatButton("+ 安装插件", true, false, func() {
 				a.pluginInstallOpen.Set(!installOpen)
 			})
-			smallButton("重新扫描", false, false, func() {
+			flatButton("重载", false, false, func() {
 				if a.svc.Plugins != nil {
 					_ = a.svc.Plugins.Reload()
 					a.refreshPlugins()
-					a.toast("已重新加载全部 JS 插件", false)
+					a.showReceipt("已重新加载全部 JS 插件")
 				}
 			})
 		})
@@ -126,45 +147,77 @@ func (a *App) renderPluginsManagerView() {
 
 	// Install local JS plugin drawer
 	if installOpen {
-		ui.Column().Style(s.Width(s.Fill), cardStyle(12), s.Gap(8)).Children(func() {
-			ui.Text("安装本地 JS 插件目录（目录需包含 plugin.json 与 main.js）").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Column().Style(s.Width(s.Fill), surfacePanelStyle(12), s.Gap(8)).Children(func() {
+			ui.Text("安装本地 JS 插件目录（需包含 plugin.json 与 main.js）").Style(
+				s.FontSize(12),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Palette.Text),
+			)
+			submitInstall := func() {
+				if a.svc.Plugins == nil {
+					return
+				}
+				dir := strings.TrimSpace(a.pluginInstallInput.Peek())
+				if dir == "" {
+					return
+				}
+				info, err := a.svc.Plugins.InstallFromDir(dir)
+				if err != nil {
+					a.toast("安装插件失败："+err.Error(), true)
+					return
+				}
+				a.pluginInstallInput.Set("")
+				a.pluginInstallOpen.Set(false)
+				a.refreshPlugins()
+				a.showReceipt("已安装插件：" + info.Manifest.Name)
+			}
 			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-				in := ui.TextInput(a.pluginInstallInput).Placeholder("输入本地插件目录绝对路径，如 ~/my-plugins/hello").Label("插件目录路径")
-				in.Style(s.Grow(1))
-				smallButton("确认安装", true, false, func() {
-					if a.svc.Plugins == nil {
-						return
-					}
-					dir := strings.TrimSpace(a.pluginInstallInput.Peek())
-					if dir == "" {
-						return
-					}
-					info, err := a.svc.Plugins.InstallFromDir(dir)
-					if err != nil {
-						a.toast("安装插件失败："+err.Error(), true)
-						return
-					}
-					a.pluginInstallInput.Set("")
-					a.pluginInstallOpen.Set(false)
-					a.refreshPlugins()
-					a.toast("已安装插件："+info.Manifest.Name, false)
-				})
+				in := ui.TextInput(a.pluginInstallInput).
+					Placeholder("输入本地插件目录绝对路径，如 ~/my-plugins/hello").
+					OnSubmit(submitInstall)
+				in.Label("插件目录路径").Style(s.Grow(1))
+				flatButton("确认安装", true, false, submitInstall)
 			})
 		})
 	}
 
 	// Active floating windows strip
 	if len(wins) > 0 {
-		ui.Column().Style(s.Width(s.Fill), cardStyle(10), s.Gap(6)).Children(func() {
-			ui.Text(fmt.Sprintf("运行中的原生悬浮窗（%d）", len(wins))).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Column().Style(s.Width(s.Fill), surfacePanelStyle(10), s.Gap(6)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+					statusDot(s.Palette.Accent)
+					ui.Text("运行中的悬浮窗").Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(s.Palette.Text),
+					)
+				})
+				subtleMeta(fmt.Sprintf("%d 个", len(wins)))
+			})
 			for _, w := range wins {
 				fw := w
-				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Gap(8)).Children(func() {
-					ui.Text(fw.Title+"（"+fw.PluginName+"）").Style(s.FontSize(12), s.TextColor(s.Palette.Text))
-					smallButton("关闭悬浮窗", false, true, func() {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(4, 6),
+					flatRowAttr(false),
+					s.Justify(s.SpaceBetween),
+					s.Align(s.Center),
+					s.Gap(8),
+				).Children(func() {
+					ui.Text(fw.Title+" · "+fw.PluginName).Style(
+						s.FontSize(12),
+						s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+						s.Grow(1),
+						s.MinWidth(s.Px(0)),
+					)
+					flatButton("关闭", false, true, func() {
 						if a.svc.Plugins != nil {
 							_ = a.svc.Plugins.CloseFloatingWindow(fw.ID)
 							a.refreshPlugins()
+							a.showReceipt("已关闭悬浮窗：" + fw.Title)
 						}
 					})
 				})
@@ -172,92 +225,97 @@ func (a *App) renderPluginsManagerView() {
 		})
 	}
 
-	filtered := make([]plugins.PluginInfo, 0, len(list))
-	for _, p := range list {
-		if q == "" ||
-			strings.Contains(strings.ToLower(p.Manifest.Name), q) ||
-			strings.Contains(strings.ToLower(p.Manifest.ID), q) ||
-			strings.Contains(strings.ToLower(p.Manifest.Description), q) {
-			filtered = append(filtered, p)
-		}
-	}
-
+	filtered := a.filteredPlugins()
 	if len(filtered) == 0 {
-		emptyState("没有找到匹配的插件", "点击「+ 安装本地插件」导入包含 plugin.json 和 main.js 的文件夹")
+		emptyStateWithHint("没有找到匹配的插件", "点击右上角「+ 安装插件」导入本地插件目录，或清空搜索词")
 		return
 	}
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-		for _, p := range filtered {
+	sectionHeader("已安装插件 · 按 Tab 或 ⌘K 展开停用 / 卸载动作", fmt.Sprintf("%d 个", len(filtered)))
+
+	// Flat single-axis keyboard-navigable plugin list (zero cards, zero 3-button row walls)
+	ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+		for idx, p := range filtered {
+			rowIdx := idx
 			pl := p
-			ui.Column().Style(s.Width(s.Fill), cardStyle(12), s.Gap(8)).Children(func() {
-				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(180))).Children(func() {
-						a.avatarOrImage("", 36, 9, pl.Manifest.Name, pl.Manifest.ID == "bili-music")
+			ui.DynamicOn(func() bool { return a.selectedIdx.Get() == rowIdx }, func(active bool) {
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(8, 10),
+					flatRowAttr(active),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.Gap(10),
+					s.Cursor(s.CursorPointer),
+				).OnClick(func() {
+					a.selectedIdx.Set(rowIdx)
+					if pl.Enabled {
+						featCode := pl.Manifest.ID
+						if len(pl.Manifest.Features) > 0 {
+							featCode = pl.Manifest.Features[0].Code
+						}
+						a.openPlugin(pl.Manifest.ID, featCode, "")
+					} else if a.svc.Plugins != nil {
+						if _, err := a.svc.Plugins.SetEnabled(pl.Manifest.ID, true); err != nil {
+							a.toast("启用插件失败："+err.Error(), true)
+						} else {
+							a.refreshPlugins()
+							a.showReceipt("已启用插件：" + pl.Manifest.Name)
+						}
+					}
+				}).Children(func() {
+					// Left: 28px avatar + name / version / subtle status + description & trigger hints
+					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
+						a.avatarOrImage("", 28, radiusButton, pl.Manifest.Name, pl.Manifest.ID == "bili-music")
 						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
-							ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
-								ui.Text(pl.Manifest.Name).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-								pillTag("v"+pl.Manifest.Version, false)
+							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+								nameColor := s.Palette.Text
+								if !pl.Enabled {
+									nameColor = s.Palette.TextMuted
+								}
+								ui.Text(pl.Manifest.Name).Style(
+									s.FontSize(13),
+									s.FontWeight(s.Medium),
+									s.TextColor(nameColor),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								)
+								if pl.Manifest.Version != "" {
+									subtleMeta("v" + pl.Manifest.Version)
+								}
 								if pl.IsBuiltin {
-									pillTag("内置", true)
+									subtleMeta("内置")
 								}
 								if !pl.Enabled {
-									pillTag("已停用", false)
+									ui.Text("已停用").Style(
+										s.FontSize(11),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Warning),
+										s.SingleLine(true),
+										s.NoShrink(true),
+									)
 								}
 							})
-							ui.Text(pl.Manifest.Description).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+
+							sub := formatPluginSubtitle(pl)
+							if sub != "" {
+								ui.Text(sub).Style(
+									s.FontSize(11.5),
+									s.TextColor(s.Palette.TextMuted),
+									s.SingleLine(true),
+									s.Ellipsis("…"),
+								)
+							}
 						})
 					})
 
-					ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Wrap(true)).Children(func() {
-						if pl.Enabled {
-							featCode := pl.Manifest.ID
-							if len(pl.Manifest.Features) > 0 {
-								featCode = pl.Manifest.Features[0].Code
-							}
-							smallButton("打开运行", true, false, func() {
-								a.openPlugin(pl.Manifest.ID, featCode, "")
-							})
-						}
-						toggleLbl := "停用"
-						if !pl.Enabled {
-							toggleLbl = "启用"
-						}
-						smallButton(toggleLbl, false, false, func() {
-							if a.svc.Plugins != nil {
-								if _, err := a.svc.Plugins.SetEnabled(pl.Manifest.ID, !pl.Enabled); err != nil {
-									a.toast("切换失败："+err.Error(), true)
-								} else {
-									a.refreshPlugins()
-								}
-							}
-						})
-						if !pl.IsBuiltin {
-							smallButton("卸载", false, true, func() {
-								if a.svc.Plugins != nil {
-									if err := a.svc.Plugins.Uninstall(pl.Manifest.ID); err != nil {
-										a.toast("卸载失败："+err.Error(), true)
-									} else {
-										a.refreshPlugins()
-										a.toast("已卸载插件："+pl.Manifest.Name, false)
-									}
-								}
-							})
-						}
-					})
+					// Right: strictly keycap only (↵ when active, ⌘N when idx < 9)
+					if active {
+						keycap("↵", true)
+					} else if rowIdx < 9 {
+						keycap(fmt.Sprintf("⌘%d", rowIdx+1), false)
+					}
 				})
-
-				// Trigger keywords row
-				if len(pl.Manifest.Features) > 0 {
-					ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
-						ui.Text("触发词：").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-						for _, f := range pl.Manifest.Features {
-							for _, cmd := range f.Cmds {
-								pillTag(cmd, false)
-							}
-						}
-					})
-				}
 			})
 		}
 	})
@@ -265,32 +323,48 @@ func (a *App) renderPluginsManagerView() {
 
 func (a *App) renderRunningPluginView(pluginID string) {
 	view := a.pluginView.Get()
-	busy := a.pluginBusy.Get()
+	busy := a.pluginShowBusy.Get()
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		// Plugin header bar
-		ui.Row().Style(s.Width(s.Fill), cardStyle(10), s.Justify(s.SpaceBetween), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-				smallButton("← 返回", false, false, func() {
-					a.runningPluginID.Set("")
-				})
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		// Compact plugin header (top Super Input header already renders ← 返回)
+		ui.Row().Style(
+			s.Width(s.Fill),
+			surfacePanelStyle(9),
+			s.Justify(s.SpaceBetween),
+			s.Align(s.Center),
+			s.Wrap(true),
+			s.Gap(8),
+		).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(s.Px(140))).Children(func() {
 				title := view.Title
 				if title == "" {
 					title = pluginID
 				}
-				ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text))
+				ui.Text(title).Style(
+					s.FontSize(13.5),
+					s.FontWeight(s.Semibold),
+					s.TextColor(s.Palette.Text),
+					s.SingleLine(true),
+					s.NoShrink(true),
+				)
 				if busy {
-					pillTag("请求中…", true)
+					statusDot(s.Palette.Accent)
+					subtleMeta("请求中…")
 				} else if view.Status != "" {
-					ui.Text(view.Status).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+					ui.Text(view.Status).Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
 				}
 			})
 
 			if len(view.Actions) > 0 {
-				ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+				ui.Row().Style(s.Gap(4), s.Wrap(true), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 					for _, act := range view.Actions {
 						ac := act
-						smallButton(ac.Label, ac.Primary, false, func() {
+						flatButton(ac.Label, ac.Primary, false, func() {
 							a.dispatchPluginAction(pluginID, ac.ID, "", "")
 						})
 					}
@@ -298,10 +372,10 @@ func (a *App) renderRunningPluginView(pluginID string) {
 			}
 		})
 
-		// Optional in-plugin Search Bar + quick chips (e.g. Bilibili Music)
+		// Optional in-plugin Search Bar + quiet quick chips (e.g. Bilibili Music)
 		if view.Search != nil {
 			sb := view.Search
-			ui.Column().Style(s.Width(s.Fill), cardStyle(11), s.Gap(8)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), surfacePanelStyle(10), s.Gap(8)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
 					ph := sb.Placeholder
 					if ph == "" {
@@ -315,16 +389,16 @@ func (a *App) renderRunningPluginView(pluginID string) {
 					if btnLbl == "" {
 						btnLbl = "搜索"
 					}
-					smallButton(btnLbl, true, false, func() {
+					flatButton(btnLbl, true, false, func() {
 						a.dispatchPluginSearch(pluginID, a.pluginSearchInput.Peek())
 					})
 				})
 				if len(sb.Chips) > 0 {
-					ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center)).Children(func() {
-						ui.Text("快捷搜索：").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+					ui.Row().Style(s.Gap(4), s.Wrap(true), s.Align(s.Center)).Children(func() {
+						subtleMeta("快捷")
 						for _, ch := range sb.Chips {
 							kw := ch
-							smallButton(kw, false, false, func() {
+							flatButton(kw, false, false, func() {
 								a.pluginSearchInput.Set(kw)
 								a.dispatchPluginSearch(pluginID, kw)
 							})
@@ -334,24 +408,29 @@ func (a *App) renderRunningPluginView(pluginID string) {
 			})
 		}
 
-		// Optional highlighted banner (e.g. currently playing Bilibili track)
+		// Optional calm now-playing / status banner (subtle 6px dot instead of garish pink slab)
 		if view.Banner != nil {
 			bn := view.Banner
 			ui.Row().Style(
 				s.Width(s.Fill),
-				s.Padding(9, 12),
-				s.Radius(10),
-				s.Background(s.LightDark(s.RGBA(251, 114, 153, 0.12), s.RGBA(251, 114, 153, 0.20))),
-				s.BorderWidth(1),
-				s.BorderColor(s.RGBA(251, 114, 153, 0.35)),
+				surfacePanelStyle(9),
 				s.Justify(s.SpaceBetween),
 				s.Align(s.Center),
 				s.Wrap(true),
 				s.Gap(8),
 			).Children(func() {
-				ui.Text(bn.Text).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(s.Px(160)))
+				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(s.Px(160))).Children(func() {
+					statusDot(colorBiliPink)
+					ui.Text(bn.Text).Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(s.Palette.Text),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
+				})
 				if bn.ActionID != "" && bn.ActionLabel != "" {
-					smallButton(bn.ActionLabel, true, false, func() {
+					flatButton(bn.ActionLabel, true, false, func() {
 						a.dispatchPluginAction(pluginID, bn.ActionID, "", "")
 					})
 				}
@@ -361,7 +440,7 @@ func (a *App) renderRunningPluginView(pluginID string) {
 		// Optional native multi-line editor (e.g. Quick Notes)
 		if view.Editor != nil {
 			ed := view.Editor
-			ui.Column().Style(s.Width(s.Fill), cardStyle(10), s.Gap(6)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), surfacePanelStyle(10), s.Gap(6)).Children(func() {
 				ta := ui.TextArea(a.pluginEditorInput).
 					Placeholder(ed.Placeholder).
 					Lines(10, 14).
@@ -372,14 +451,15 @@ func (a *App) renderRunningPluginView(pluginID string) {
 			})
 		}
 
-		// Declarative items list (supports cover art, subtitle, badge & per-row buttons)
+		// Declarative items list: flat hoverable rows separated by 2px gap (zero card-every-row)
 		if len(view.Items) > 0 {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
 				for _, it := range view.Items {
 					item := it
 					ui.Row().Style(
 						s.Width(s.Fill),
-						cardStyle(9),
+						s.Padding(8, 10),
+						flatRowAttr(false),
 						s.Justify(s.SpaceBetween),
 						s.Align(s.Center),
 						s.Wrap(true),
@@ -387,26 +467,37 @@ func (a *App) renderRunningPluginView(pluginID string) {
 					).Children(func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Grow(1), s.MinWidth(s.Px(180))).Children(func() {
 							if item.CoverURL != "" {
-								a.avatarOrImage(item.CoverURL, 46, 8, item.Title, true)
+								a.avatarOrImage(item.CoverURL, 40, radiusButton, item.Title, true)
 							}
 							ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
 								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-									ui.Text(item.Title).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.Ellipsis("…"))
+									ui.Text(item.Title).Style(
+										s.FontSize(13),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Text),
+										s.SingleLine(true),
+										s.Ellipsis("…"),
+									)
 									if item.Badge != "" {
-										pillTag(item.Badge, false)
+										subtleMeta(item.Badge)
 									}
 								})
 								if item.Subtitle != "" {
-									ui.Text(item.Subtitle).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+									ui.Text(item.Subtitle).Style(
+										s.FontSize(11.5),
+										s.TextColor(s.Palette.TextMuted),
+										s.SingleLine(true),
+										s.Ellipsis("…"),
+									)
 								}
 							})
 						})
 
 						if len(item.Actions) > 0 {
-							ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Wrap(true)).Children(func() {
+							ui.Row().Style(s.Gap(4), s.Align(s.Center), s.Wrap(true), s.NoShrink(true)).Children(func() {
 								for _, act := range item.Actions {
 									ac := act
-									smallButton(ac.Label, ac.Primary, false, func() {
+									flatButton(ac.Label, ac.Primary, false, func() {
 										a.dispatchPluginAction(pluginID, ac.ID, item.ID, "")
 									})
 								}
@@ -416,7 +507,93 @@ func (a *App) renderRunningPluginView(pluginID string) {
 				}
 			})
 		} else if view.Editor == nil && view.EmptyTitle != "" {
-			emptyState(view.EmptyTitle, view.EmptySub)
+			emptyStateWithHint(view.EmptyTitle, view.EmptySub)
 		}
 	})
+}
+
+func formatPluginSubtitle(pl plugins.PluginInfo) string {
+	trigger := formatPluginTriggers(pl)
+	desc := strings.TrimSpace(pl.Manifest.Description)
+	switch {
+	case trigger != "" && desc != "":
+		return trigger + " · " + desc
+	case trigger != "":
+		return trigger
+	default:
+		return desc
+	}
+}
+
+func formatPluginTriggers(pl plugins.PluginInfo) string {
+	var asciiShort []string
+	var others []string
+	seen := make(map[string]struct{})
+	for _, f := range pl.Manifest.Features {
+		for _, cmd := range f.Cmds {
+			c := strings.TrimSpace(cmd)
+			if c == "" {
+				continue
+			}
+			key := strings.ToLower(c)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if isShortASCIITrigger(c) {
+				asciiShort = append(asciiShort, c)
+			} else {
+				others = append(others, c)
+			}
+		}
+	}
+
+	picked := make([]string, 0, 2)
+	if len(asciiShort) > 0 {
+		picked = append(picked, "@"+asciiShort[0])
+		for _, o := range others {
+			if len(picked) >= 2 {
+				break
+			}
+			// Prefer a clean Chinese / non-ASCII descriptive keyword when available.
+			if !isShortASCIITrigger(o) && !strings.HasPrefix(strings.ToLower(o), strings.ToLower(asciiShort[0])) {
+				if len([]rune(o)) <= 4 && !strings.ContainsAny(o, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+					picked = append(picked, o)
+				}
+			}
+		}
+		if len(picked) < 2 && len(others) > 0 {
+			picked = append(picked, others[0])
+		}
+	} else {
+		for _, o := range others {
+			if len(picked) >= 2 {
+				break
+			}
+			if len(picked) == 0 {
+				picked = append(picked, "@"+o)
+			} else {
+				picked = append(picked, o)
+			}
+		}
+	}
+	if len(picked) == 0 {
+		return ""
+	}
+	return "触发：" + strings.Join(picked, " · ")
+}
+
+func isShortASCIITrigger(str string) bool {
+	if len(str) == 0 || len(str) > 4 {
+		return false
+	}
+	for i := 0; i < len(str); i++ {
+		c := str[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }

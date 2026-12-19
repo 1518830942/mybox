@@ -2,11 +2,12 @@
 
 MyBox 是一个基于 [`github.com/egoist/mygo`](https://github.com/egoist/mygo) **原生 UI 引擎（`mygo/ui`，GPU 硬件渲染，零 WebView、零 Node.js、零 CGO）** 构建的跨平台桌面效率启动器与工具箱，支持 macOS、Windows 与 Linux，默认使用 **`Alt+Space`** 全局唤起主面板并常驻系统托盘。
 
-## 为什么选择纯原生 UI（v2.0.0）
+## v3.0.0 核心体验亮点
 
-- **100% 零 WebView**：不嵌入浏览器内核、不依赖 WebView2 / WKWebView / WebKitGTK，启动更快、内存更低、渲染帧率原生丝滑。
-- **纯 Go 单一技术栈**：移除全部前端构建工具链（无 React/Vite/Node.js），仅需 Go 即可直接交叉编译 macOS、Windows、Linux 三端原生安装包。
-- **内置纯 Go JS 插件引擎（Goja）**：兼容类 uTools 的 `plugin.json` + `main.js` 插件开发模型，JS 插件以声明式原生组件（`utools.render(...)`、`utools.openFloating(...)`）直接驱动 MyGo 原生窗口与系统原生音视频播放（`mygo/ui/video`）。
+- **Super Input 超级输入框（`/` 切功能、`@` 唤插件与项目）**：支持拼音首字母（`/wj` `/gd` `/db` `@bz` `@gw`）与中文输入法顿号 `、` 容错；拖入文件、粘贴截图或分享口令自动转为上下文胶囊并给出一步回车直达推荐，告别繁琐弹窗。
+- **全键盘闭环与统一动作面板（`Tab` / `⌘K`）**：`↑↓` 选择、`↵` 主动作、`⌘↵` 次动作、`⌘C` 复制、`⌘⌫` 删除（支持 `⌘Z` 真撤销）、`⌘1–9` 直达、`⌘Esc` 回首页与 `Esc` 逐层退回；应用启动支持 Alfred 式前缀锁定越用越顺手。
+- **底部动态岛并发状态栏**：音乐播放、10 万文件索引、应用内差分更新与淡紫完成回执自动按紧急度仲裁为 `1 主 + 1 副`，简洁安静不堆叠。
+- **100% 零 WebView 纯原生架构**：纯 Go 单一技术栈（零 Node.js、零 CGO），10 万文件检索低至 `0.00067 ms`，支持 macOS / Windows / Linux 跨平台打包与 Ed25519 签名差分应用内自动更新。
 
 ## 已交付核心功能（7 大模块）
 
@@ -51,7 +52,7 @@ MyBox 是一个基于 [`github.com/egoist/mygo`](https://github.com/egoist/mygo)
 
 ```bash
 # 使用 MyGo 打包当前平台及跨平台安装包（输出至 build/release/）
-go tool mygo build -version 2.0.0 -platform darwin/arm64,darwin/amd64,windows/amd64,linux/amd64
+go tool mygo build -version 3.0.0 -platform darwin/arm64,darwin/amd64,windows/amd64,linux/amd64
 ```
 
 ### 直接运行
@@ -99,6 +100,7 @@ utools.onAction(function (ev) {
 
 ## 项目文档与进度
 
+- v3 产品交互与设计圣经：[docs/v3-product-design-bible.md](docs/v3-product-design-bible.md)
 - 需求记录：[docs/content/docs/requirements/_index.md](docs/content/docs/requirements/_index.md)
 - 架构与 Spec 方案：[docs/content/docs/spec/_index.md](docs/content/docs/spec/_index.md)
 - 方案复审记录：[docs/content/docs/review/_index.md](docs/content/docs/review/_index.md)

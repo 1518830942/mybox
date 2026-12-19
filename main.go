@@ -124,6 +124,8 @@ func main() {
 
 	shell := desktop.NewShell(settingsSvc, appsSvc, uiApp.MainView)
 	uiApp.SetWindowHooks(shell.Hide, shell.SetPinned)
+	shell.SetOnShow(uiApp.OnWindowShow)
+	shell.SetOnHide(uiApp.OnWindowHide)
 	shell.SetOnFileDrop(uiApp.ReceiveDroppedFiles)
 	shell.SetOnCheckUpdates(uiApp.OpenUpdateCheck)
 
@@ -140,7 +142,7 @@ func main() {
 			if err := fileSvc.RebuildIndex(); err != nil {
 				log.Printf("initial file index error: %v", err)
 			}
-			uiApp.RefreshAll()
+			uiApp.RefreshAllAsync()
 			time.Sleep(4 * time.Second)
 			updaterSvc.CheckAsync()
 		}()

@@ -14,16 +14,31 @@ import (
 )
 
 const (
-	DefaultShortcut = "Alt+Space"
-	AppVersion      = "0.1.0-phase1"
+	DefaultShortcut         = "Alt+Space"
+	DefaultAutoResetSeconds = 60
+	AppVersion              = "3.0.0"
 )
 
 // Config holds persisted user settings.
 type Config struct {
-	Shortcut    string `json:"shortcut"`
-	Theme       string `json:"theme"` // "system" | "light" | "dark"
-	HideOnBlur  bool   `json:"hideOnBlur"`
-	OpenAtLogin bool   `json:"openAtLogin"`
+	Shortcut         string `json:"shortcut"`
+	Theme            string `json:"theme"` // "system" | "light" | "dark"
+	HideOnBlur       bool   `json:"hideOnBlur"`
+	OpenAtLogin      bool   `json:"openAtLogin"`
+	CompactMode      bool   `json:"compactMode"`
+	AutoResetSeconds int    `json:"autoResetSeconds"`
+	ClipboardAware   bool   `json:"clipboardAware"`
+}
+
+func defaultConfig() Config {
+	return Config{
+		Shortcut:         DefaultShortcut,
+		Theme:            "system",
+		HideOnBlur:       true,
+		CompactMode:      false,
+		AutoResetSeconds: DefaultAutoResetSeconds,
+		ClipboardAware:   true,
+	}
 }
 
 // ShortcutStatus describes the live global hotkey registration state.
@@ -59,11 +74,7 @@ func New(st *store.Store, mediaBaseURL string) (*Service, error) {
 	s := &Service{
 		store:        st,
 		mediaBaseURL: mediaBaseURL,
-		cfg: Config{
-			Shortcut:   DefaultShortcut,
-			Theme:      "system",
-			HideOnBlur: true,
-		},
+		cfg:          defaultConfig(),
 		shortcutStatus: ShortcutStatus{
 			Shortcut:   DefaultShortcut,
 			Registered: false,
@@ -190,6 +201,45 @@ func (s *Service) UpdateHideOnBlur(enabled bool) (View, error) {
 	return s.Get(), nil
 }
 
+// UpdateCompactMode toggles compact density layout for the launcher.
+func (s *Service) UpdateCompactMode(enabled bool) (View, error) {
+	s.mu.Lock()
+	s.cfg.CompactMode = enabled
+	err := s.saveLocked("app_config", s.cfg)
+	s.mu.Unlock()
+	if err != nil {
+		return View{}, err
+	}
+	return s.Get(), nil
+}
+
+// UpdateAutoResetSeconds updates idle query auto-reset timeout in seconds (0 disables auto-reset).
+func (s *Service) UpdateAutoResetSeconds(seconds int) (View, error) {
+	if seconds < 0 {
+		return View{}, errors.New("自动重置时间不能为负数")
+	}
+	s.mu.Lock()
+	s.cfg.AutoResetSeconds = seconds
+	err := s.saveLocked("app_config", s.cfg)
+	s.mu.Unlock()
+	if err != nil {
+		return View{}, err
+	}
+	return s.Get(), nil
+}
+
+// UpdateClipboardAware toggles non-intrusive clipboard context awareness.
+func (s *Service) UpdateClipboardAware(enabled bool) (View, error) {
+	s.mu.Lock()
+	s.cfg.ClipboardAware = enabled
+	err := s.saveLocked("app_config", s.cfg)
+	s.mu.Unlock()
+	if err != nil {
+		return View{}, err
+	}
+	return s.Get(), nil
+}
+
 func (s *Service) load() error {
 	var raw string
 	err := s.store.DB().QueryRow(`SELECT value FROM settings WHERE key = 'app_config'`).Scan(&raw)
@@ -199,7 +249,9 @@ func (s *Service) load() error {
 	if err != nil {
 		return fmt.Errorf("load settings: %w", err)
 	}
-	var loaded Config
+	// Pre-populate defaults so legacy JSON payloads missing new v3 keys inherit
+	// their intended defaults while explicit values (e.g. 0 or false) are preserved.
+	loaded := defaultConfig()
 	if err := json.Unmarshal([]byte(raw), &loaded); err != nil {
 		return fmt.Errorf("decode settings: %w", err)
 	}
@@ -208,6 +260,9 @@ func (s *Service) load() error {
 	}
 	if loaded.Theme != "system" && loaded.Theme != "light" && loaded.Theme != "dark" {
 		loaded.Theme = "system"
+	}
+	if loaded.AutoResetSeconds < 0 {
+		loaded.AutoResetSeconds = DefaultAutoResetSeconds
 	}
 	s.cfg = loaded
 	s.shortcutStatus.Shortcut = loaded.Shortcut

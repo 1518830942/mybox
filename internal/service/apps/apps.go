@@ -70,6 +70,7 @@ type Service struct {
 	apps      []cachedApp
 	byPath    map[string]int
 	usage     map[string]usageStats
+	latched   map[string]string
 	refreshed bool
 }
 
@@ -80,8 +81,12 @@ func New(st *store.Store, m *media.Server, provider Provider) (*Service, error) 
 		media:    m,
 		provider: provider,
 		usage:    make(map[string]usageStats),
+		latched:  make(map[string]string),
 	}
 	if err := s.loadUsage(); err != nil {
+		return nil, err
+	}
+	if err := s.loadLatched(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -170,6 +175,10 @@ func (s *Service) Search(query string, limit int) ([]AppItem, error) {
 	}
 
 	s.mu.RLock()
+	latchedPath := ""
+	if qLower != "" {
+		latchedPath = s.latched[qLower]
+	}
 	matches := make([]scored, 0, min(len(s.apps), limit))
 	for i := range s.apps {
 		a := &s.apps[i]
@@ -193,10 +202,14 @@ func (s *Service) Search(query string, limit int) ([]AppItem, error) {
 			continue
 		}
 		freqBoost := int(math.Log2(float64(u.launchCount)+1) * 28)
+		score := base + freqBoost
+		if latchedPath != "" && a.raw.Path == latchedPath {
+			score += 50000
+		}
 		matches = append(matches, scored{
 			idx:   i,
 			usage: u,
-			score: base + freqBoost,
+			score: score,
 		})
 	}
 
@@ -295,6 +308,12 @@ func (s *Service) IconBytesByURL(imgURL string) ([]byte, bool) {
 
 // Launch starts the application identified by appPath and records MRU frequency.
 func (s *Service) Launch(appPath string) error {
+	return s.LaunchWithQuery(appPath, "")
+}
+
+// LaunchWithQuery starts the application identified by appPath, records MRU frequency,
+// and latches non-empty search prefixes so the selected app ranks first on future searches.
+func (s *Service) LaunchWithQuery(appPath, query string) error {
 	s.mu.RLock()
 	var target *InstalledApp
 	for _, a := range s.apps {
@@ -318,19 +337,43 @@ func (s *Service) Launch(appPath string) error {
 		return err
 	}
 
+	latchPrefix := ""
+	if strings.TrimSpace(query) != "" {
+		qLower, _ := pinyin.NormalizeQuery(query)
+		if len(qLower) > 0 && len(qLower) <= 24 {
+			latchPrefix = qLower
+		}
+	}
+
 	now := time.Now().Unix()
 	s.mu.Lock()
 	u := s.usage[appPath]
 	u.launchCount++
 	u.lastUsedAt = now
 	s.usage[appPath] = u
+	if latchPrefix != "" {
+		s.latched[latchPrefix] = appPath
+	}
 	s.mu.Unlock()
 
-	_, err := s.store.DB().Exec(`
+	if _, err := s.store.DB().Exec(`
 INSERT INTO app_usage(app_path, launch_count, last_used_at) VALUES (?, 1, ?)
 ON CONFLICT(app_path) DO UPDATE SET launch_count = app_usage.launch_count + 1, last_used_at = excluded.last_used_at`,
-		appPath, now)
-	return err
+		appPath, now); err != nil {
+		return err
+	}
+	if latchPrefix != "" {
+		if _, err := s.store.DB().Exec(`
+INSERT INTO app_prefix_latch(prefix, app_path, hit_count, updated_at) VALUES (?, ?, 1, ?)
+ON CONFLICT(prefix) DO UPDATE SET
+  hit_count = CASE WHEN app_prefix_latch.app_path = excluded.app_path THEN app_prefix_latch.hit_count + 1 ELSE 1 END,
+  app_path = excluded.app_path,
+  updated_at = excluded.updated_at`,
+			latchPrefix, appPath, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) resolveIconURL(a cachedApp) string {
@@ -361,6 +404,22 @@ func (s *Service) loadUsage() error {
 			return err
 		}
 		s.usage[p] = usageStats{launchCount: cnt, lastUsedAt: last}
+	}
+	return rows.Err()
+}
+
+func (s *Service) loadLatched() error {
+	rows, err := s.store.ReadDB().Query(`SELECT prefix, app_path FROM app_prefix_latch`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prefix, appPath string
+		if err := rows.Scan(&prefix, &appPath); err != nil {
+			return err
+		}
+		s.latched[prefix] = appPath
 	}
 	return rows.Err()
 }

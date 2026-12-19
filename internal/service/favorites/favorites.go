@@ -371,6 +371,66 @@ func (s *Service) Delete(id string) error {
 	return nil
 }
 
+// Restore re-inserts a previously deleted FavoriteItem preserving its ID, metadata, status,
+// and timestamps to support Tier-1 true undo (⌘Z).
+func (s *Service) Restore(item FavoriteItem) (FavoriteItem, error) {
+	rawURL := strings.TrimSpace(item.URL)
+	if rawURL == "" {
+		return FavoriteItem{}, errors.New("收藏链接不能为空")
+	}
+	id := strings.TrimSpace(item.ID)
+	if id == "" {
+		id = newID("fav")
+	}
+	plat := strings.TrimSpace(item.Platform)
+	if plat == "" {
+		plat = detectPlatform(rawURL)
+	}
+	canon := strings.TrimSpace(item.CanonicalURL)
+	if canon == "" {
+		canon = canonicalizeURL(rawURL)
+	}
+	if canon == "" {
+		canon = rawURL
+	}
+	title := strings.TrimSpace(item.Title)
+	if title == "" {
+		title = rawURL
+	}
+	status := strings.TrimSpace(item.Status)
+	if status != "unread" && status != "read" {
+		status = "unread"
+	}
+	collectedAt := item.CollectedAt
+	if collectedAt <= 0 {
+		collectedAt = s.nowFunc().Unix()
+	}
+
+	s.mu.Lock()
+	_, err := s.store.DB().Exec(`
+INSERT INTO favorites(id, platform, title, author, url, canonical_url, cover_url, note, status, collected_at, last_reminded_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+  platform = excluded.platform,
+  title = excluded.title,
+  author = excluded.author,
+  url = excluded.url,
+  canonical_url = excluded.canonical_url,
+  cover_url = excluded.cover_url,
+  note = excluded.note,
+  status = excluded.status,
+  collected_at = excluded.collected_at,
+  last_reminded_at = excluded.last_reminded_at`,
+		id, plat, title, strings.TrimSpace(item.Author), rawURL, canon,
+		strings.TrimSpace(item.CoverURL), strings.TrimSpace(item.Note),
+		status, collectedAt, item.LastRemindedAt)
+	s.mu.Unlock()
+	if err != nil {
+		return FavoriteItem{}, err
+	}
+	return s.getByID(id)
+}
+
 func (s *Service) upsertBatch(forcedPlatform string, rawItems []RawScannedItem, enrichMeta bool) (ImportResult, error) {
 	res := ImportResult{Items: make([]FavoriteItem, 0)}
 	now := s.nowFunc().Unix()

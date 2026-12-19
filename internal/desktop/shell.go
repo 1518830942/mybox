@@ -29,12 +29,15 @@ type Shell struct {
 	tray         *mygo.Tray
 	settings     *settings.Service
 	apps         *apps.Service
-	viewFn       func()
+	viewFn         func()
 	quitting       bool
 	pinned         bool
+	hiding         bool
 	onReadyHook    func()
 	onFileDropFn   func(paths []string)
 	onCheckUpdates func()
+	onShow         func()
+	onHide         func()
 }
 
 // NewShell constructs the pure Native UI desktop shell coordinator.
@@ -64,6 +67,20 @@ func (s *Shell) SetOnFileDrop(fn func(paths []string)) {
 func (s *Shell) SetOnCheckUpdates(fn func()) {
 	s.mu.Lock()
 	s.onCheckUpdates = fn
+	s.mu.Unlock()
+}
+
+// SetOnShow registers an optional callback invoked whenever Show brings the panel forward.
+func (s *Shell) SetOnShow(fn func()) {
+	s.mu.Lock()
+	s.onShow = fn
+	s.mu.Unlock()
+}
+
+// SetOnHide registers an optional callback invoked whenever Hide or blur-hide hides the panel.
+func (s *Shell) SetOnHide(fn func()) {
+	s.mu.Lock()
+	s.onHide = fn
 	s.mu.Unlock()
 }
 
@@ -112,6 +129,12 @@ func (s *Shell) Show() {
 	s.panel.SetPosition(x, y)
 	s.panel.Show()
 	s.panel.Focus()
+	s.mu.RLock()
+	onShow := s.onShow
+	s.mu.RUnlock()
+	if onShow != nil {
+		onShow()
+	}
 	go func() {
 		_, _ = s.apps.Refresh()
 	}()
@@ -119,10 +142,34 @@ func (s *Shell) Show() {
 
 // Hide hides the panel if visible.
 func (s *Shell) Hide() {
+	s.hidePanel()
+}
+
+func (s *Shell) hidePanel() {
 	if s.panel == nil {
 		return
 	}
+	s.mu.Lock()
+	if s.hiding {
+		s.mu.Unlock()
+		return
+	}
+	s.hiding = true
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.hiding = false
+		s.mu.Unlock()
+	}()
+
 	s.panel.Hide()
+	s.mu.RLock()
+	onHide := s.onHide
+	s.mu.RUnlock()
+	if onHide != nil {
+		onHide()
+	}
 }
 
 // Toggle flips panel visibility.
@@ -152,7 +199,7 @@ func (s *Shell) ready() {
 		Frameless:    true,
 		Transparent:  true,
 		Vibrancy:     mygo.VibrancyGlass,
-		CornerRadius: 16,
+		CornerRadius: 12,
 		Width:        PanelWidth,
 		Height:       PanelHeight,
 		MinWidth:     390,
@@ -168,7 +215,7 @@ func (s *Shell) ready() {
 			return
 		}
 		e.PreventDefault()
-		s.panel.Hide()
+		s.hidePanel()
 	})
 
 	s.panel.OnBlur(func() {
@@ -178,7 +225,10 @@ func (s *Shell) ready() {
 		if pinned || !s.settings.CurrentConfig().HideOnBlur {
 			return
 		}
-		s.panel.Hide()
+		if !s.panel.IsVisible() {
+			return
+		}
+		s.hidePanel()
 	})
 
 	s.panel.OnFileDrop(func(e *mygo.FileDropEvent) {

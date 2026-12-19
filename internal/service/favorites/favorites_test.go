@@ -78,3 +78,59 @@ Go 并发调度原理深度解析 https://www.zhihu.com/question/123456?utm_sour
 		t.Fatalf("SendToTodo failed: %+v err=%v", createdTodo, err)
 	}
 }
+
+func TestFavoritesDeleteAndRestoreRoundTrip(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	svc := New(st, nil, Options{DisableMetaFetch: true})
+
+	imp, err := svc.ImportTextOrLinks("Go 调度器源码解析 https://www.zhihu.com/question/556677?utm_source=test")
+	if err != nil || len(imp.Items) != 1 {
+		t.Fatalf("import failed: %+v err=%v", imp, err)
+	}
+	orig := imp.Items[0]
+
+	// Populate rich fields to verify full column preservation across Delete -> Restore.
+	orig.Author = "Go 内核研习社"
+	orig.CoverURL = "https://picx.zhimg.com/cover.png"
+	orig.Note = "周末精读"
+	orig.Status = "read"
+	orig.CollectedAt = 1700000000
+	orig.LastRemindedAt = 1700500000
+	if _, err := st.DB().Exec(`
+UPDATE favorites
+SET author = ?, cover_url = ?, note = ?, status = ?, collected_at = ?, last_reminded_at = ?
+WHERE id = ?`,
+		orig.Author, orig.CoverURL, orig.Note, orig.Status, orig.CollectedAt, orig.LastRemindedAt, orig.ID); err != nil {
+		t.Fatalf("update test fields: %v", err)
+	}
+
+	if err := svc.Delete(orig.ID); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	if _, err := svc.getByID(orig.ID); err == nil {
+		t.Fatalf("expected deleted favorite to be missing before restore")
+	}
+
+	restored, err := svc.Restore(orig)
+	if err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	if restored.ID != orig.ID ||
+		restored.Platform != orig.Platform ||
+		restored.Title != orig.Title ||
+		restored.Author != orig.Author ||
+		restored.URL != orig.URL ||
+		restored.CanonicalURL != orig.CanonicalURL ||
+		restored.CoverURL != orig.CoverURL ||
+		restored.Note != orig.Note ||
+		restored.Status != orig.Status ||
+		restored.CollectedAt != orig.CollectedAt ||
+		restored.LastRemindedAt != orig.LastRemindedAt {
+		t.Fatalf("restored favorite mismatch:\ngot:  %+v\nwant: %+v", restored, orig)
+	}
+}

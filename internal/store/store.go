@@ -223,6 +223,18 @@ CREATE TABLE IF NOT EXISTS plugin_kv (
 );
 `,
 	},
+	{
+		version: 2,
+		name:    "v3_prefix_latch",
+		sql: `
+CREATE TABLE IF NOT EXISTS app_prefix_latch (
+  prefix TEXT PRIMARY KEY,
+  app_path TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

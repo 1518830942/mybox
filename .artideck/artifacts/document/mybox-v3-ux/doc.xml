@@ -1,0 +1,217 @@
+<doc>
+  <h1 id="Zb6sHhnu">MyBox v3 · 交互重构与统一设计语言总纲</h1>
+  <p id="V-O2bWiB">这份文档是 MyBox 的长期设计资产（Design System Artifact）。它先解决「<b>全键盘闭环</b>」「<b>超级指令框（Super Input）</b>」「<b>视觉质感摆脱工具表单感</b>」三个根本问题，再指导后续纯原生界面（<code>mygo/ui</code>）的 1:1 落地，避免再走“先堆功能、后补颜值”的回头路。</p>
+  <alert id="7pBo4WGs" type="important">
+    <p><b>完整设计资产一览（建议按顺序体验后拍板）：</b>先在 <ref artboard="mybox-v3-directions" group="visual-direction">3 套视觉方向画板</ref> 挑风格，查看 <ref artboard="mybox-v3-directions" group="state-matrix-spec">12 类全场景状态总表</ref> 与 <ref artboard="mybox-v3-directions" group="component-anatomy-spec">9 类卡片全态拆解</ref>，观看 <ref html="mybox-v3-motion">单组件八态连续物理动效（seek(t)）</ref>，最后去 <ref html="mybox-v3-playground">可试敲键盘交互沙盒</ref> 亲手敲一遍 <code>/</code>、<code>@</code>、<code>Tab</code> / <code>⌘K</code>。</p>
+  </alert>
+  <h2 id="wvuZ5bdH">一、为什么 v2.2 让人觉得“功能齐了但不好用”？</h2>
+  <table id="tpSpPSOE">
+    <tr>
+      <th>
+        <p>用户真实痛点</p>
+      </th>
+      <th>
+        <p>v2.2 现状问题</p>
+      </th>
+      <th>
+        <p>v3 彻底重构方案</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><b>键盘流断裂</b></p>
+      </td>
+      <td>
+        <p>仅应用/文件支持上下键；归档、待办、收藏必须用鼠标点；每行尾部塞 3–4 个小按钮。</p>
+      </td>
+      <td>
+        <p><b>全模块 100% 键盘闭环</b>：<code>↑/↓</code> 选行、<code>Enter</code> 主动作、<b><code>Tab</code> / <code>⌘K</code> 呼出二级动作浮层</b>，行尾彻底清空杂乱按钮。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><b>插件与功能入口藏太深</b></p>
+      </td>
+      <td>
+        <p>隐藏前缀 <code>f </code> / <code>v </code> / <code>t </code> 记不住，且顶部一排 7 个传统网页 Tab 挤占视线。</p>
+      </td>
+      <td>
+        <p>取消 7 格顶栏，全面采用 <b><code>/</code> 斜杠指令菜单</b> + <b><code>@</code> 插件与项目上下文唤起</b>（支持中文与拼音首字母）。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><b>输入框不够强</b></p>
+      </td>
+      <td>
+        <p>只是一个普通单行搜索框；剪贴板截图与拖入文件另开一条笨重横幅。</p>
+      </td>
+      <td>
+        <p>参考 <b>uTools + Agent Input</b> 打造 <b>Super Input 超级指令框</b>：粘贴截图、拖入文件、选中项目直接变成输入框内的可删改<b>上下文胶囊（Chip）</b>，自动推荐下一步。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><b>UI 太朴素（表单堆砌感）</b></p>
+      </td>
+      <td>
+        <p>灰框套灰框、字号层级平、每行信息密度无主次，像内部管理后台。</p>
+      </td>
+      <td>
+        <p>建立统一 <b>Design Tokens</b>（材质层级、极细 1px 描边、克制强调色、呼吸留白、清晰的空态引导与微动效节奏）。</p>
+      </td>
+    </tr>
+  </table>
+  <h2 id="pvqDk3mi">二、核心交互模型：Super Input + 全键盘三级闭环</h2>
+  <p id="9KlBZcRi">打开 MyBox（默认 <code>Alt+Space</code>）后，用户的眼睛与双手永远只需要面对<b>唯一一个超级指令框</b>。所有复杂能力通过 <code>/</code>、<code>@</code>、胶囊上下文与 <code>⌘K</code> 按需浮现，用完即收。</p>
+  <mermaid id="AJ7aHbn8">flowchart LR
+    Wake[&quot;Alt+Space 唤起&quot;] --&gt; Input[&quot;Super Input 超级指令框&quot;]
+    Input --&gt;|&quot;直接输入关键词/拼音&quot;| Omni[&quot;全能混搜（应用 / 文件 / 归档 / 待办）&quot;]
+    Input --&gt;|&quot;输入 /&quot;| Slash[&quot;斜杠指令菜单（/file /vault /todo /fav /update）&quot;]
+    Input --&gt;|&quot;输入 @&quot;| At[&quot;插件与上下文菜单（@B站音乐 @速记便签 @项目目录）&quot;]
+    Input --&gt;|&quot;粘贴截图 / 拖入文件&quot;| Chip[&quot;内联上下文胶囊 + 智能推荐动作&quot;]
+    Omni --&gt; Nav[&quot;↑ / ↓ 选中任意条目&quot;]
+    Slash --&gt; Nav
+    At --&gt; Nav
+    Chip --&gt; Nav
+    Nav --&gt;|&quot;Enter&quot;| Primary[&quot;立即执行主动作（打开 / 启动 / 切版 / 勾选）&quot;]
+    Nav --&gt;|&quot;Tab 或 ⌘K&quot;| Popover[&quot;二级动作浮层（定位 / 归档 / 加待办 / 切版本 / 删除）&quot;]
+    Nav --&gt;|&quot;Esc&quot;| Unwind[&quot;逐级回退（浮层 → 胶囊 → 搜索词 → 隐藏面板）&quot;]</mermaid>
+  <h3 id="xFTUsjqN">1. 斜杠指令（<code>/</code>）与上下文唤起（<code>@</code>）规范</h3>
+  <p id="xfQ9JXf0">配套静态状态拆解见 <ref artboard="mybox-v3-directions" to="zFwZiQEYqk65PdtfTnXAH" group="super-input-states">超级指令框关键状态画板</ref>，交互手感可直接在 <ref html="mybox-v3-playground" to="3eCBCKHgQ0SHTNAtx8inw">可试敲原型</ref> 里体验：</p>
+  <table id="UfrqjFJr">
+    <tr>
+      <th>
+        <p>触发符</p>
+      </th>
+      <th>
+        <p>职责分工</p>
+      </th>
+      <th>
+        <p>高频示例（均支持中文与拼音首字母）</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><code>/</code></p>
+      </td>
+      <td>
+        <p>切换内置模块或执行系统级指令</p>
+      </td>
+      <td>
+        <p><code>/file</code>（<code>/wj</code> 文件）、<code>/vault</code>（<code>/gd</code> 部门归档）、<code>/todo</code>（<code>/db</code> 待办）、<code>/fav</code>（<code>/sc</code> 收藏）、<code>/update</code>（检查更新）、<code>/theme</code>（切换深浅色）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>@</code></p>
+      </td>
+      <td>
+        <p>唤起插件或绑定目标上下文</p>
+      </td>
+      <td>
+        <p><code>@B站音乐</code>（<code>@bz</code>）、<code>@速记便签</code>（<code>@bq</code>）、<code>@产品部/官网改版</code>（直接定位归档目标）、<code>@剪贴板</code>（直接抓取当前复制的截图或文件）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><b>内联胶囊</b></p>
+      </td>
+      <td>
+        <p>承载多模态输入对象（类似 Agent Input）</p>
+      </td>
+      <td>
+        <p>拖入 <code>首页方案.docx</code> → 输入框内出现蓝色文件胶囊 → 下方首推「归档到 @产品部/官网改版（v2.1）」与「加入待办」，回车即完成；按 <code>Backspace</code> 即可退格删掉胶囊。</p>
+      </td>
+    </tr>
+  </table>
+  <h3 id="SjmzIEu1">2. 统一快捷键心智（全模块零例外）</h3>
+  <table id="fI15byQP">
+    <tr>
+      <th>
+        <p>按键</p>
+      </th>
+      <th>
+        <p>行为（全 7 大模块统一）</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><code>↑</code> / <code>↓</code>（或 <code>Ctrl+P</code> / <code>Ctrl+N</code>）</p>
+      </td>
+      <td>
+        <p>在候选列表、斜杠菜单、插件条目或动作浮层中上下移动光标</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>Enter</code></p>
+      </td>
+      <td>
+        <p>执行高亮条目的唯一主动作（应用=启动、文件=打开、归档=打开当前版、待办=勾选/取消完成、收藏=打开原页）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>Tab</code> 或 <code>⌘K</code> / <code>Ctrl+K</code></p>
+      </td>
+      <td>
+        <p>呼出高亮条目的<b>二级动作浮层</b>（如：在访达定位、归档为新版本、加入待办、切换历史版本、复制路径），全程不碰鼠标</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>⌘1</code> ～ <code>⌘9</code></p>
+      </td>
+      <td>
+        <p>一键直达列表前 9 项，零次方向键移动</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>⌘V</code>（输入框空或聚焦时）</p>
+      </td>
+      <td>
+        <p>智能识别剪贴板图片/文件/抖音知乎小红书口令，自动生成上下文胶囊并给出对应一键动作</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>Esc</code></p>
+      </td>
+      <td>
+        <p>逐级优雅回退：关闭动作浮层 → 退出当前 <code>/</code> 或 <code>@</code> 模式 → 清空输入与胶囊 → 隐藏窗口</p>
+      </td>
+    </tr>
+  </table>
+  <h2 id="FOf5wBYK">三、3 套视觉方向对比与决策点</h2>
+  <p id="Bq4qyFdd">为了既摆脱“AI 古朴表单感”，又守住桌面效率工具的高专注与低干扰，我们在 <ref artboard="mybox-v3-directions" to="zFwZiQEYqk65PdtfTnXAH" group="visual-direction">3 套视觉方向画板</ref> 中准备了三种完全不同的视觉语言：</p>
+  <ul id="-HLq2i47">
+    <li id="-zSHs8ty"><b>方案 A · 曜石磨砂（Obsidian Glass · 推荐）</b>：对标 Raycast / Apple Spotlight 的通透玻璃层级、1px 极细高光描边、无 Tab 干扰、极简底栏快捷键提示。<b>最耐看、最像原生 macOS / Windows 11 顶级效率软件。</b></li>
+    <li id="ZZvtzcWV"><b>方案 B · 瑞士纸墨（Swiss Ink）</b>：对标 Linear / Things 的克制排版与极高阅读清晰度，暖白与炭黑双主题、利落的左侧细线选中指示，适合长时间高频处理文档与待办的用户。</li>
+    <li id="P4E17B12"><b>方案 C · Bento 工作台（Studio Bento）</b>：输入为空时呈现带精致视觉封面与数字微卡片的 Bento 仪表台（常用应用宫格 + 正在播放的 B 站黑胶小卡 + 积灰提醒卡片 + 待办快览），<b>一旦开始打字瞬间切换为高密度极速命令列表</b>——兼顾视觉冲击力与键盘效率。</li>
+  </ul>
+  <h2 id="mT8kQ2vR">四、全场景状态机与连续物理动效规范</h2>
+  <p id="kP5nL1wS">为了彻底杜绝“只画 3 张静态好图、真正用起来到处是断层与丑陋弹窗”的问题，我们在写任何一行 Go 代码前，先把所有边缘状态、视觉克制原则与连续转场节奏全部定死：</p>
+  <ul id="qR9xN4bM">
+    <li id="zW3dC7jH"><b>全场景状态总表</b>（<ref artboard="mybox-v3-directions" to="zFwZiQEYqk65PdtfTnXAH" group="state-matrix-spec">查看 12 类状态总表</ref>）：穷举空态、极速混搜、零命中兜底、斜杠指令、<code>@</code> 插件、单/多胶囊、二级浮层、异步加载、完成回执、后台多任务共存与报错/更新态。坚持「同一时刻焦点只给最要紧的一件事，其余退成胶囊或数字」。</li>
+    <li id="yV6fB2tK"><b>组件全态与视觉克制</b>（<ref artboard="mybox-v3-directions" to="zFwZiQEYqk65PdtfTnXAH" group="component-anatomy-spec">查看 9 类卡片拆解</ref>）：黑白墨色为底、<b>禁止渐变与发光</b>、统一图标线宽；语义色严格克制——蓝只给当前键盘焦点、紫只给刚完成回执勾、朱红只给报错与不可逆删除二次确认。</li>
+    <li id="xU8mD5pL"><b>单组件八态连续物理动效</b>（<ref html="mybox-v3-motion" to="yDul3zErZZmqRxmROTDTj">打开可拖帧 seek(t) 动效演示</ref>）：同一容器通过解析闭式弹簧方程（<code>seek(t)</code> 纯时间函数，零 CSS transition、微小克制过冲）连续变形穿过 8 个核心状态，内容切换配短微模糊、首尾帧严格闭合；支持随时暂停拖帧到任意 <code>0.01s</code> 局部调优。</li>
+  </ul>
+  <h2 id="xgfzP2AT">五、待你拍板的 4 个关键设计决定</h2>
+  <steps id="1znQNj6u">
+    <step id="s_vq0cqc3r" title="选择主视觉方向">
+      <p>整体颜值与气质首选哪一套？（先看 <ref artboard="mybox-v3-directions" group="visual-direction">3 套视觉画板</ref> 再选）：<ask id="pick-visual-style" recommend="obsidian-glass"><option value="obsidian-glass" hint="对标 Raycast/Spotlight，通透磨砂 + 极简高质感">方案 A：曜石磨砂（极客通透）</option><option value="swiss-ink" hint="对标 Linear/Things，极致清爽高对比">方案 B：瑞士纸墨（克制清晰）</option><option value="studio-bento" hint="空态展示 Bento 视觉卡片，打字秒切命令行">方案 C：Bento 工作台（视觉感更强）</option></ask></p>
+    </step>
+    <step id="s_4zr6subl" title="空输入框时的默认首页形态">
+      <p>刚按 <code>Alt+Space</code> 呼出、还没打字时，你最想第一时间看到什么？<ask id="pick-empty-state" recommend="hybrid-bento"><option value="compact-bar" hint="类似 uTools/Spotlight，刚呼出只有一条干净输入框，打字才展开">极简单条输入框（纯命令流）</option><option value="hybrid-bento" hint="展示常用应用 + 正在播放/待办/积灰微卡片，打字秒变搜索列表">智能工作台速览（Bento 卡片 + 常用入口）</option><option value="recent-list" hint="直接列出最近高频使用的应用与文件">最近使用混合列表</option></ask></p>
+    </step>
+    <step id="s_wgyru18y" title="二级动作浮层的主呼出键">
+      <p>选中文件/待办/归档项后，不用鼠标点按钮，哪个键呼出「定位 / 归档 / 加待办 / 切版本」菜单最顺手？<ask id="pick-action-key" recommend="both"><option value="both" hint="Tab 顺手单手按、⌘K 符合主流效率软件习惯，两者同时支持">同时支持 Tab 和 ⌘K / Ctrl+K</option><option value="cmdk" hint="Tab 专用于指令自动补全，⌘K 专用于呼出动作菜单">Tab 仅做补全，⌘K 呼出动作菜单</option><option value="right-arrow" hint="按右方向键 → 展开动作，← 返回列表">使用 → 右方向键展开动作</option></ask></p>
+    </step>
+    <step id="s_03uut1fk" title="还有什么希望补充的细节？">
+      <p>如果有其他顺手习惯（比如想要更圆润/更紧凑、想保留某个固定入口等），直接写在这里：<ask id="extra-notes" placeholder="写下你的想法，或直接在画板上点图批注…" /></p>
+    </step>
+  </steps>
+</doc>
+

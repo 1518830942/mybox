@@ -20,7 +20,7 @@ import (
 
 const (
 	// DefaultVersion is the fallback app version when running unbundled (e.g., go run / tests).
-	DefaultVersion = "2.2.0"
+	DefaultVersion = "3.0.0"
 	// ReleasesPageURL is the public GitHub Releases page for manual fallback download.
 	ReleasesPageURL = "https://github.com/1518830942/mybox/releases"
 	latestAPIURL    = "https://api.github.com/repos/1518830942/mybox/releases/latest"
